@@ -1,6 +1,7 @@
 //! Starts real instances with their own folders, pairs them, and uses one from the other through the real program.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     net::TcpListener,
@@ -14,22 +15,28 @@ use std::{
 const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
 struct Machine {
+    name: &'static str,
     dir: PathBuf,
     serving: Child,
 }
 
 impl Machine {
-    fn start(name: &str) -> Machine {
+    fn start(name: &'static str) -> Machine {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let test = format!("reach-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let dir = std::env::temp_dir().join(test);
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        fs::create_dir_all(dir.join("shared")).unwrap();
+        let shared = dir.join("shared");
+        fs::create_dir_all(&shared).unwrap();
         fs::create_dir(dir.join("user")).unwrap();
-        fs::write(dir.join("user/config.toml"), format!("name = \"{name}\"\nport = {port}\nlisten = \"127.0.0.1\"\n"))
-            .unwrap();
+        let group = format!("[groups.drop]\ncan = [\"read\", \"write\"]\nfolders = [{:?}]\n", shared.to_str().unwrap());
+        fs::write(
+            dir.join("user/config.toml"),
+            format!("name = \"{name}\"\nport = {port}\nlisten = \"127.0.0.1\"\n{group}"),
+        )
+        .unwrap();
         let serving = reach(&dir, &["serve"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let machine = Machine { dir, serving };
+        let machine = Machine { name, dir, serving };
         wait_until("the instance is up", || machine.run(&["status"]).status.success());
         machine
     }
@@ -52,6 +59,11 @@ impl Machine {
 
     fn path(&self, inner: &str) -> String {
         self.dir.join(inner).components().collect::<PathBuf>().to_str().unwrap().to_owned()
+    }
+
+    /// The same path, as another machine writes it.
+    fn remote(&self, inner: &str) -> String {
+        format!("{}:{}", self.name, self.path(inner))
     }
 
     /// Pairs so that this machine gets `gives` on `other`, and `other` gets `takes` here.
@@ -83,10 +95,10 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Alpha may do everything on beta, and beta may do nothing on alpha.
+/// Alpha may do everything on beta, and beta may only look at alpha.
 fn pair() -> (Machine, Machine) {
     let (alpha, beta) = (Machine::start("alpha"), Machine::start("beta"));
-    alpha.join(&beta, "user", &[]);
+    alpha.join(&beta, "user", &["--allow", "view"]);
     (alpha, beta)
 }
 
@@ -148,15 +160,122 @@ fn commands_end_with_their_caller_and_with_its_rights() {
 fn rights_hold() {
     let (alpha, beta) = pair();
     let gamma = Machine::start("gamma");
-    gamma.join(&beta, "user", &[]);
+    gamma.join(&beta, "drop", &[]);
+    fs::write(gamma.path("mine"), "mine").unwrap();
+    let mine = &gamma.path("mine");
+
+    // Beta may only look at alpha.
+    fs::write(alpha.path("shared/note"), "seen").unwrap();
+    beta.ok(&["copy", &alpha.remote("shared/note"), &beta.path("note")]);
+    assert_eq!(fs::read_to_string(beta.path("note")).unwrap(), "seen");
+    beta.refused(&["copy", &beta.path("note"), &alpha.remote("shared/note")], "not allowed");
     beta.refused(&["run", "alpha", "echo no"], "not allowed");
+    if cfg!(windows) {
+        beta.refused(&["copy", r"alpha:\\localhost\share\x", &beta.path("x")], "not on a drive");
+    }
+
+    // Gamma may use one folder on beta, however a path is written.
+    gamma.ok(&["copy", mine, &beta.remote("shared/mine")]);
+    assert_eq!(fs::read_to_string(beta.path("shared/mine")).unwrap(), "mine");
+    for outside in ["note", "shared/../note", "shared/../new", "new/x"] {
+        gamma.refused(&["copy", mine, &beta.remote(outside)], "outside your folders");
+    }
+    gamma.refused(&["copy", &beta.remote("note"), &gamma.path("taken")], "outside your folders");
+    let (link, target) = (beta.path("shared/out"), beta.path(""));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(Command::new("cmd").args(["/c", "mklink", "/J", &link, &target]).output().unwrap().status.success());
+    gamma.refused(&["copy", mine, &beta.remote("shared/out/planted")], "outside your folders");
+    fs::create_dir(gamma.path("out")).unwrap();
+    fs::write(gamma.path("out/planted"), "x").unwrap();
+    gamma.refused(&["copy", &gamma.path("out"), &beta.remote("shared")], "is a link");
+    assert!(!Path::new(&beta.path("planted")).exists());
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/", gamma.path("out/link")).unwrap();
+        gamma.refused(&["copy", &gamma.path("out"), &beta.remote("shared/new/")], "links stay out");
+        assert!(fs::symlink_metadata(beta.path("shared/new/out/link")).is_err());
+    }
+
+    // Nobody reads or replaces reach's own folder, not even as part of a larger one.
+    beta.refused(&["copy", &alpha.remote("user/key"), &beta.path("key")], "own keys");
+    beta.ok(&["copy", &alpha.remote(""), &beta.path("whole")]);
+    assert!(Path::new(&beta.path("whole/shared/note")).exists() && !Path::new(&beta.path("whole/user")).exists());
+    let before = fs::read(beta.path("user/config.toml")).unwrap();
+    let fake = alpha.path(&format!("fake/{}", beta.dir.file_name().unwrap().to_str().unwrap()));
+    fs::create_dir_all(Path::new(&fake).join("user")).unwrap();
+    fs::write(Path::new(&fake).join("user/config.toml"), "").unwrap();
+    alpha.run(&["copy", &fake, &format!("beta:{}", beta.dir.parent().unwrap().display())]);
+    assert_eq!(fs::read(beta.path("user/config.toml")).unwrap(), before);
 
     // A change applies at once, and a code works once.
-    gamma.ok(&["run", "beta", "echo yes"]);
     beta.ok(&["allow", "gamma"]);
-    gamma.refused(&["run", "beta", "echo no"], "not allowed");
+    gamma.refused(&["copy", mine, &beta.remote("shared/mine")], "not allowed");
     let code = beta.ok(&["invite"]);
     let join: Vec<_> = code.split(' ').skip(1).collect();
     gamma.ok(&join);
     alpha.refused(&join, "not valid any more");
+}
+
+/// All paths below a folder, with the content of the files.
+fn content(root: &str) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let (mut all, mut folders) = (BTreeMap::new(), vec![PathBuf::from(root)]);
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            all.insert(path.strip_prefix(root).unwrap().to_owned(), fs::read(&path).ok());
+            if path.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn copies_folders_and_only_what_changed() {
+    let (alpha, beta) = pair();
+    fs::create_dir_all(alpha.path("tree/deep/er")).unwrap();
+    fs::create_dir(alpha.path("tree/empty")).unwrap();
+    fs::write(alpha.path("tree/small ümläut.txt"), "x").unwrap();
+    fs::write(alpha.path("tree/deep/er/text"), "same line\n".repeat(400_000)).unwrap();
+    let noise: Vec<u8> = (0..9_000_001u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    fs::write(alpha.path("tree/noise"), &noise).unwrap();
+    // Far more than are handled at once. The first is empty.
+    for n in 0..97 {
+        fs::write(alpha.path(&format!("tree/deep/{n}")), "x".repeat(n)).unwrap();
+    }
+
+    // Like `cp`: into a folder that exists or is written like one, else under the new name.
+    let copy = || alpha.ok(&["copy", &alpha.path("tree"), &beta.remote("shared")]);
+    let first = copy();
+    assert!(first.starts_with("100 files"), "{first}");
+    fs::write(alpha.path("tree/small ümläut.txt"), "changed").unwrap();
+    let second = copy();
+    assert!(second.starts_with("1 files") && second.contains("99 already"), "{second}");
+    alpha.ok(&["copy", &beta.remote("shared/tree"), &alpha.path("back")]);
+    assert!(content(&alpha.path("back")) == content(&alpha.path("tree")));
+    alpha.ok(&["copy", &alpha.path("tree/noise"), &format!("{}/", beta.remote("made"))]);
+    assert!(fs::read(beta.path("made/noise")).unwrap() == noise);
+
+    // One that cannot be read is named, and the others still arrive.
+    let locked = alpha.path("tree/deep/1");
+    #[cfg(windows)]
+    let _held = std::os::windows::fs::OpenOptionsExt::share_mode(fs::OpenOptions::new().read(true), 0).open(&locked);
+    #[cfg(unix)]
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    alpha.refused(&["copy", &alpha.path("tree"), &beta.remote("partly")], "1: ");
+    assert_eq!(content(&beta.path("partly")).len(), content(&beta.path("shared/tree")).len() - 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(alpha.path("tree/noise"), PermissionsExt::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("deep/0", alpha.path("tree/link")).unwrap();
+        fs::set_permissions(&locked, PermissionsExt::from_mode(0o644)).unwrap();
+        copy();
+        assert_eq!(fs::metadata(beta.path("shared/tree/noise")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_link(beta.path("shared/tree/link")).unwrap(), Path::new("deep/0"));
+    }
 }

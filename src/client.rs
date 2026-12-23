@@ -2,13 +2,50 @@
 
 use std::fmt::Write;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::{
-    config::Scope,
-    local,
-    wire::{Found, Info, Local, Status},
+    config::{Scope, expand},
+    files,
+    local::{self, open},
+    wire::{Copied, Found, Info, Local, Request, Status, answer},
 };
+
+/// `machine:path`, or None for a path on this machine. A single letter before the colon is a Windows drive.
+pub fn split(place: &str) -> Option<(&str, &str)> {
+    let (machine, path) = place.split_once(':')?;
+    (machine.len() > 1 && !machine.contains(['/', '\\', '.'])).then_some((machine, path))
+}
+
+fn name_of(path: &str) -> Result<String> {
+    let name = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+    if name.is_empty() || name == "." || name == ".." || name == "~" || name.ends_with(':') {
+        bail!("name the file or folder to copy, not `{path}`");
+    }
+    Ok(name.into())
+}
+
+pub async fn copy(scope: Scope, from: &str, to: &str) -> Result<Copied> {
+    let here = |path: &str| if path.starts_with('~') { expand(path) } else { Ok(std::path::absolute(path)?) };
+    match (split(from), split(to)) {
+        (None, Some((machine, path))) => {
+            let from = here(from)?;
+            let name = name_of(&from.to_string_lossy())?;
+            let mut stream = open(scope, machine, &Request::Put { path: path.into(), name }).await?;
+            answer::<()>(&mut stream.r).await?;
+            files::send_tree(from, &mut stream.r, &mut stream.w).await
+        }
+        (Some((machine, path)), None) => {
+            let name = name_of(path)?;
+            let place = here(to)?;
+            let mut stream = open(scope, machine, &Request::Get { path: path.into() }).await?;
+            answer::<()>(&mut stream.r).await?;
+            files::recv_tree(place, to.ends_with(['/', '\\']), &name, true, &mut stream.r, &mut stream.w).await
+        }
+        (Some(_), Some(_)) => bail!("one side must be on this machine"),
+        (None, None) => bail!("one side must be on another machine, like `mac:~/Downloads`"),
+    }
+}
 
 pub async fn status(scope: Scope) -> Result<String> {
     let status: Status = local::ask(scope, &Local::Status).await?;
@@ -29,4 +66,25 @@ pub async fn status(scope: Scope) -> Result<String> {
         writeln!(shown, "  it may here: {}", list(m.allowed_here))?;
     }
     Ok(shown.trim_end().into())
+}
+
+pub fn summary(copied: &Copied) -> String {
+    let mut shown = format!("{} files, {:.1} MB", copied.files, copied.bytes as f64 / 1e6);
+    if copied.unchanged > 0 {
+        shown += &format!(", {} already up to date", copied.unchanged);
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drives_are_not_machines() {
+        assert_eq!(split(r"C:\Users"), None);
+        assert_eq!(split("mac:~/a:b"), Some(("mac", "~/a:b")));
+        assert_eq!(split("./odd:name"), None);
+        assert_eq!(split(r"mac:C:\x"), Some(("mac", r"C:\x")));
+    }
 }

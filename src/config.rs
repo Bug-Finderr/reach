@@ -6,7 +6,7 @@ use std::{
     fmt, fs,
     io::{IsTerminal, Write},
     net::Ipv4Addr,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 use anyhow::{Context, Result, bail};
@@ -28,6 +28,8 @@ pub enum Scope {
 #[serde(rename_all = "lowercase")]
 pub enum Right {
     Run,
+    Read,
+    Write,
 }
 
 impl fmt::Display for Right {
@@ -40,6 +42,9 @@ impl fmt::Display for Right {
 #[serde(deny_unknown_fields)]
 pub struct Group {
     pub can: BTreeSet<Right>,
+    /// Limits `read` and `write` to these folders. Empty means everywhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -81,6 +86,71 @@ impl Access {
             bail!("not allowed: this machine has not given you `{right}`");
         }
         Ok(())
+    }
+
+    pub fn everywhere(&self, right: Right) -> bool {
+        self.0.iter().any(|g| g.can.contains(&right) && g.folders.is_empty())
+    }
+
+    pub fn path(&self, right: Right, path: &str) -> Result<PathBuf> {
+        self.check(right)?;
+        let path = expand(path)?;
+        // Windows sends the person's password hash to the server of any network path it looks at.
+        if let Some(Component::Prefix(start)) = path.components().next()
+            && !matches!(start.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            && self.check(Right::Run).is_err()
+        {
+            bail!("not allowed: {} is not on a drive of this machine", path.display());
+        }
+        let real = resolve(&path)?;
+        if is_private(&real) {
+            bail!("not allowed: {} holds reach's own keys and rights", path.display());
+        }
+        if self.everywhere(right) {
+            return Ok(path);
+        }
+        let inside = |folder: &PathBuf| {
+            expand(&folder.to_string_lossy()).is_ok_and(|f| f.canonicalize().is_ok_and(|f| real.starts_with(f)))
+        };
+        if !self.0.iter().any(|g| g.can.contains(&right) && g.folders.iter().any(inside)) {
+            bail!("not allowed: {} is outside your folders", path.display());
+        }
+        Ok(real)
+    }
+}
+
+/// Whether a path is inside the folder of any reach instance, of any person. The key in there would let a reader pose
+/// as this machine.
+pub fn is_private(path: &Path) -> bool {
+    let real = resolve(path).unwrap_or_else(|_| path.to_owned());
+    let own = [Scope::User, Scope::System].into_iter().filter_map(|s| s.dir().ok()?.canonicalize().ok());
+    own.into_iter().any(|dir| real.starts_with(dir))
+        || real.ancestors().any(|p| {
+            let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let parent = p.parent().map(name).unwrap_or_default();
+            // A path can have a second form that does not start like `dir`, such as a network path to this machine.
+            name(p) == "reach" && [".config", "local", "programdata", "application support"].contains(&&*parent)
+        })
+}
+
+/// The real location of a path whose last parts may not exist yet.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut at = path;
+    loop {
+        // A dangling link exists but cannot be resolved: writing to it would land wherever it points.
+        if at.symlink_metadata().is_ok() {
+            let mut real = at.canonicalize().with_context(|| format!("cannot open {}", at.display()))?;
+            real.extend(missing.iter().rev());
+            return Ok(real);
+        }
+        match (at.file_name(), at.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                at = parent;
+            }
+            _ => bail!("{} does not exist", path.display()),
+        }
     }
 }
 
@@ -174,11 +244,12 @@ impl Config {
         }
         use Right::*;
         let can = match name {
-            _ if name == scope.full() => [Run].into(),
+            "view" => [Read].into(),
+            _ if name == scope.full() => [Run, Read, Write].into(),
             "admin" => bail!("admin access belongs to the system instance: use --system, as an administrator"),
             _ => bail!("there is no group called `{name}`"),
         };
-        Ok(Group { can })
+        Ok(Group { can, folders: Vec::new() })
     }
 
     pub fn check_groups(&self, scope: Scope, names: &[String]) -> Result<()> {
@@ -203,12 +274,12 @@ impl Config {
     }
 }
 
-/// Keeps names easy to type and safe to print.
+/// Keeps names easy to type and safe to print, and never a single letter, which would look like a drive.
 fn clean_name(name: &str) -> String {
     let first = name.split('.').next().unwrap_or_default().to_lowercase();
     let clean: String = first.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
     let clean = clean.trim_matches('-');
-    if clean.is_empty() { "machine".into() } else { clean.to_owned() }
+    if clean.len() < 2 { format!("machine{clean}") } else { clean.to_owned() }
 }
 
 /// The name that finds this machine on its own network, with `.local` after it.

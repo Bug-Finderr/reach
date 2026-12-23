@@ -19,6 +19,7 @@ use tokio::{
 
 use crate::{
     config::{Config, Peer, Right, Scope},
+    files,
     net::{self, ANSWER_TIMEOUT, Id, Me, own_hosts},
     run,
     wire::{
@@ -191,10 +192,12 @@ impl Node {
         let access = config.access(self.scope, peer);
         self.scope.log(&format!("{name}  {}", describe(&request)));
 
-        let w = &mut stream.w;
+        let Stream { r, w } = &mut *stream;
         let allowed = match &request {
             Request::Run(_) => access.check(Right::Run),
             Request::Info => Ok(()),
+            // `access.path` checks these.
+            Request::Put { .. } | Request::Get { .. } => Ok(()),
         };
         if allowed.is_err() {
             return reply(w, allowed).await;
@@ -202,6 +205,17 @@ impl Node {
         match request {
             Request::Info => reply(w, anyhow::Ok(self.info(access.rights()))).await,
             Request::Run(run) => run::attached(run, stream).await,
+            Request::Put { path, name } => {
+                let as_folder = path.ends_with(['/', '\\']);
+                let path = access.path(Right::Write, &path);
+                reply(w, path.as_ref().map(drop)).await?;
+                files::recv_tree(path?, as_folder, &name, access.everywhere(Right::Write), r, w).await.map(drop)
+            }
+            Request::Get { path } => {
+                let path = access.path(Right::Read, &path);
+                reply(w, path.as_ref().map(drop)).await?;
+                files::send_tree(path?, r, w).await.map(drop)
+            }
         }
     }
 
@@ -320,6 +334,8 @@ async fn relay(from: &mut Reader, to: &mut Writer) -> Result<()> {
 fn describe(request: &Request) -> String {
     let text = match request {
         Request::Run(run) => format!("run {}", run.command),
+        Request::Put { path, name } => format!("put {name} in {path}"),
+        Request::Get { path } => format!("get {path}"),
         other => format!("{other:?}").to_lowercase(),
     };
     text.replace(char::is_control, " ").chars().take(500).collect()

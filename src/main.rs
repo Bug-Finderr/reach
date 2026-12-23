@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod files;
 mod local;
 mod net;
 mod node;
@@ -32,7 +33,7 @@ enum Action {
     Status,
     /// Make a one-time code that lets another machine in
     Invite {
-        /// What it may do here: user, admin (with --system) or your own groups
+        /// What it may do here: view, user, admin (with --system) or your own groups
         #[arg(long = "as", value_delimiter = ',')]
         groups: Vec<String>,
     },
@@ -61,6 +62,8 @@ enum Action {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
+    /// Copy files or folders: write the other side as machine:path
+    Copy { from: String, to: String },
     /// Run in the foreground
     Serve,
 }
@@ -109,6 +112,20 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
             };
             let run = Run { command, cwd: folder };
             return attach(local::open(scope, &machine, &Request::Run(run)).await?).await;
+        }
+        Action::Copy { from, to } => {
+            let began = std::time::Instant::now();
+            let copied = client::copy(scope, &from, &to).await?;
+            for problem in &copied.problems {
+                eprintln!("problem: {problem}");
+            }
+            let seconds = began.elapsed().as_secs_f64();
+            println!(
+                "{} in {seconds:.1} s ({:.1} MB/s)",
+                client::summary(&copied),
+                copied.bytes as f64 / 1e6 / seconds
+            );
+            return Ok(i32::from(!copied.problems.is_empty()));
         }
         Action::Serve => serve(scope).await?,
     }

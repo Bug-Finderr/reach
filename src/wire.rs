@@ -15,9 +15,13 @@ pub const HEAD: usize = 5;
 pub enum Kind {
     Json,
     Data,
+    /// Many smaller frames, compressed together (see `files`).
+    Packed,
     Stderr,
     /// The sender has no more data. A stream that ends without it means the other side is gone.
     Eof,
+    /// The current file could not be read to the end; the payload says why.
+    Broken,
 }
 
 pub type Reader = Pin<Box<dyn AsyncRead + Send>>;
@@ -46,8 +50,10 @@ pub fn read_head(head: [u8; HEAD]) -> Result<(Kind, usize)> {
     let kind = match head[0] {
         0 => Kind::Json,
         1 => Kind::Data,
-        2 => Kind::Stderr,
-        3 => Kind::Eof,
+        2 => Kind::Packed,
+        3 => Kind::Stderr,
+        4 => Kind::Eof,
+        5 => Kind::Broken,
         k => bail!("unknown message kind {k}"),
     };
     let len = u32::from_le_bytes(head[1..].try_into()?) as usize;
@@ -130,6 +136,13 @@ pub enum Request {
     Info,
     /// Runs until it ends or the caller goes away.
     Run(Run),
+    Put {
+        path: String,
+        name: String,
+    },
+    Get {
+        path: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -142,6 +155,14 @@ pub struct Info {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Exit {
     pub code: i32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Copied {
+    pub files: u64,
+    pub bytes: u64,
+    pub unchanged: u64,
+    pub problems: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
