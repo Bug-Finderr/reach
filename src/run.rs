@@ -1,8 +1,14 @@
-//! Running commands for other machines.
+//! Running commands for other machines: attached, or in a terminal.
 
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    io::{Read, Write},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command as Process},
@@ -12,7 +18,7 @@ use tokio::{
 
 use crate::{
     config::{expand, home},
-    wire::{Command, Exit, Kind, Run, Stream, Writer, recv, reply, send, send_json},
+    wire::{Command, Exit, Kind, Resize, Run, Stream, Writer, recv, reply, send, send_json},
 };
 
 const CHUNK: usize = 64 << 10;
@@ -244,4 +250,67 @@ pub async fn attached(run: Run, Stream { r, w }: &mut Stream) -> Result<()> {
     };
     stop.0 = None;
     send_json(w, &Exit { code }).await
+}
+
+pub async fn terminal(cols: u16, rows: u16, Stream { r, w }: &mut Stream) -> Result<()> {
+    let size = |cols, rows| PtySize { cols, rows, pixel_width: 0, pixel_height: 0 };
+    let open = || -> Result<_> {
+        let pair = native_pty_system().openpty(size(cols, rows))?;
+        let mut command = CommandBuilder::new(default_shell());
+        #[cfg(unix)]
+        command.arg("-l");
+        command.env("TERM", "xterm-256color");
+        command.cwd(home()?);
+        let (output, input) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
+        let child = pair.slave.spawn_command(command)?;
+        let mut killer = child.clone_killer();
+        Ok((child, Stop(Some(move || drop(killer.kill()))), output, input, pair.master))
+    };
+    let opened = open();
+    reply(w, opened.as_ref().map(drop)).await?;
+    let (mut child, mut stop, mut output, mut input, master) = opened?;
+    let mut ended = tokio::task::spawn_blocking(move || child.wait());
+
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(16);
+    std::thread::spawn(move || {
+        let mut buf = vec![0; CHUNK];
+        while let Ok(n @ 1..) = output.read(&mut buf) {
+            if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE);
+    std::thread::spawn(move || {
+        while let Some(data) = in_rx.blocking_recv() {
+            if input.write_all(&data).and_then(|()| input.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    let caller = async move {
+        while let Ok(Some((kind, data))) = recv(r).await {
+            if kind == Kind::Data {
+                let _ = in_tx.send(data).await;
+            } else if let Ok(Resize { cols, rows }) = serde_json::from_slice(&data) {
+                let _ = master.resize(size(cols, rows));
+            }
+        }
+    };
+    tokio::pin!(caller);
+    let status = loop {
+        tokio::select! {
+            Some(data) = out_rx.recv() => {
+                send(w, Kind::Data, &data).await?;
+                w.flush().await?;
+            }
+            status = &mut ended => break status??,
+            () = &mut caller => bail!("the caller went away"),
+        }
+    };
+    stop.0 = None;
+    while let Ok(Some(data)) = timeout(DRAIN, out_rx.recv()).await {
+        send(w, Kind::Data, &data).await?;
+    }
+    send_json(w, &Exit { code: status.exit_code() as i32 }).await
 }

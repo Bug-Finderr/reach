@@ -279,3 +279,17 @@ fn copies_folders_and_only_what_changed() {
         assert_eq!(fs::read_link(beta.path("shared/tree/link")).unwrap(), Path::new("deep/0"));
     }
 }
+
+#[test]
+fn opens_a_terminal() {
+    let (alpha, _beta) = pair();
+    let mut terminal = reach(&alpha.dir, &["shell", "beta"]);
+    let mut terminal = terminal.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    // Windows first asks where the cursor is, as it would ask a real terminal.
+    let keys = if cfg!(windows) { "\x1b[1;1Recho mark-$(40+2)\rexit 5\r" } else { "echo mark-$((40+2))\nexit 5\n" };
+    let mut keyboard = terminal.stdin.take().unwrap();
+    keyboard.write_all(keys.as_bytes()).unwrap();
+    let output = terminal.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("mark-42"));
+    assert_eq!(output.status.code(), Some(5));
+}

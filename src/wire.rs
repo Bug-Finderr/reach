@@ -136,6 +136,10 @@ pub enum Request {
     Info,
     /// Runs until it ends or the caller goes away.
     Run(Run),
+    Terminal {
+        cols: u16,
+        rows: u16,
+    },
     Put {
         path: String,
         name: String,
@@ -143,6 +147,13 @@ pub enum Request {
     Get {
         path: String,
     },
+}
+
+/// Sent as JSON among a terminal's input.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Resize {
+    pub cols: u16,
+    pub rows: u16,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

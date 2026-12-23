@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use tokio::{io::AsyncWriteExt, sync::mpsc};
 
 use config::Scope;
-use wire::{Exit, Kind, Local, Request, Run, Stream, answer, recv, send};
+use wire::{Exit, Kind, Local, Request, Resize, Run, Stream, answer, recv, send, send_json};
 
 /// Let agents and people work across your machines, without sharing logins.
 #[derive(Parser)]
@@ -62,6 +62,8 @@ enum Action {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
+    /// Open a terminal
+    Shell { machine: String },
     /// Copy files or folders: write the other side as machine:path
     Copy { from: String, to: String },
     /// Run in the foreground
@@ -111,7 +113,12 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
                 _ => wire::Command::Exec { args: command },
             };
             let run = Run { command, cwd: folder };
-            return attach(local::open(scope, &machine, &Request::Run(run)).await?).await;
+            return attach(local::open(scope, &machine, &Request::Run(run)).await?, None).await;
+        }
+        Action::Shell { machine } => {
+            let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+            let stream = local::open(scope, &machine, &Request::Terminal { cols, rows }).await?;
+            return attach(stream, Some((cols, rows))).await;
         }
         Action::Copy { from, to } => {
             let began = std::time::Instant::now();
@@ -164,12 +171,18 @@ async fn serve(scope: Scope) -> Result<()> {
 }
 
 /// Reads this process's input on its own thread, since that cannot be interrupted.
-fn input() -> mpsc::Receiver<Vec<u8>> {
+fn input(raw: bool) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel(16);
     std::thread::spawn(move || {
         let mut buf = vec![0; 64 << 10];
-        while let Ok(n @ 1..) = stdin().lock().read(&mut buf) {
-            if tx.blocking_send(buf[..n].to_vec()).is_err() {
+        while let Ok(n) = stdin().lock().read(&mut buf) {
+            let data = match n {
+                // Rust takes Ctrl+Z in a Windows console for the end of the input.
+                0 if raw && cfg!(windows) => b"\x1a",
+                0 => break,
+                n => &buf[..n],
+            };
+            if tx.blocking_send(data.to_vec()).is_err() {
                 break;
             }
         }
@@ -198,17 +211,30 @@ fn print(mut out: impl Write + IsTerminal, held: &mut Vec<u8>, data: &[u8]) -> R
     Ok(out.flush()?)
 }
 
-async fn attach(Stream { mut r, mut w }: Stream) -> Result<i32> {
+/// With a size it is a terminal, else a command.
+async fn attach(Stream { mut r, mut w }: Stream, mut size: Option<(u16, u16)>) -> Result<i32> {
     answer::<()>(&mut r).await?;
-    let mut input = input();
+    let raw = if size.is_some() && stdin().is_terminal() { Some(RawMode::on()?) } else { None };
+    let mut input = input(raw.is_some());
     tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(300));
         loop {
-            let data = input.recv().await;
-            let kind = if data.is_some() { Kind::Data } else { Kind::Eof };
-            send(&mut w, kind, data.as_deref().unwrap_or_default()).await?;
-            w.flush().await?;
-            if kind == Kind::Eof {
-                return anyhow::Ok(());
+            tokio::select! {
+                data = input.recv() => {
+                    let kind = if data.is_some() { Kind::Data } else { Kind::Eof };
+                    send(&mut w, kind, data.as_deref().unwrap_or_default()).await?;
+                    w.flush().await?;
+                    if kind == Kind::Eof {
+                        return anyhow::Ok(());
+                    }
+                }
+                _ = tick.tick(), if size.is_some() => {
+                    let now = crossterm::terminal::size().ok();
+                    if let Some((cols, rows)) = now.filter(|_| now != size) {
+                        size = now;
+                        send_json(&mut w, &Resize { cols, rows }).await?;
+                    }
+                }
             }
         }
     });
@@ -219,6 +245,49 @@ async fn attach(Stream { mut r, mut w }: Stream) -> Result<i32> {
             (Kind::Stderr, data) => print(stderr().lock(), &mut err, &data)?,
             (Kind::Json, data) => return Ok(serde_json::from_slice::<Exit>(&data)?.code),
             (kind, _) => bail!("unexpected {kind:?} message"),
+        }
+    }
+}
+
+/// Passes keys on as they are typed, until it is dropped.
+struct RawMode {
+    #[cfg(windows)]
+    before: [(windows_sys::Win32::Foundation::HANDLE, u32); 2],
+}
+
+impl RawMode {
+    #[cfg(unix)]
+    fn on() -> Result<RawMode> {
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(RawMode {})
+    }
+
+    #[cfg(windows)]
+    fn on() -> Result<RawMode> {
+        use windows_sys::Win32::System::Console::*;
+        let before = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE].map(|which| unsafe {
+            let (handle, mut mode) = (GetStdHandle(which), 0);
+            GetConsoleMode(handle, &mut mode);
+            (handle, mode)
+        });
+        let [(input, keys), (output, shown)] = before;
+        let raw = keys & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+        unsafe {
+            // Arrow keys, colours and the like are escape codes on the other side.
+            SetConsoleMode(input, raw | ENABLE_VIRTUAL_TERMINAL_INPUT);
+            SetConsoleMode(output, shown | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+        Ok(RawMode { before })
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = crossterm::terminal::disable_raw_mode();
+        #[cfg(windows)]
+        for (handle, mode) in self.before {
+            unsafe { windows_sys::Win32::System::Console::SetConsoleMode(handle, mode) };
         }
     }
 }

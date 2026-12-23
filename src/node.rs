@@ -194,7 +194,7 @@ impl Node {
 
         let Stream { r, w } = &mut *stream;
         let allowed = match &request {
-            Request::Run(_) => access.check(Right::Run),
+            Request::Run(_) | Request::Terminal { .. } => access.check(Right::Run),
             Request::Info => Ok(()),
             // `access.path` checks these.
             Request::Put { .. } | Request::Get { .. } => Ok(()),
@@ -205,6 +205,7 @@ impl Node {
         match request {
             Request::Info => reply(w, anyhow::Ok(self.info(access.rights()))).await,
             Request::Run(run) => run::attached(run, stream).await,
+            Request::Terminal { cols, rows } => run::terminal(cols, rows, stream).await,
             Request::Put { path, name } => {
                 let as_folder = path.ends_with(['/', '\\']);
                 let path = access.path(Right::Write, &path);

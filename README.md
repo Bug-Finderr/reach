@@ -32,6 +32,7 @@ It prints a `reach join …` command. Run that on the other machine within 10 mi
 reach status
 reach run mac 'uname -a'
 reach run mac git status            # several arguments run exactly as given
+reach shell mac                     # a terminal
 reach copy project mac:~/work/      # files or folders, only what changed
 reach copy mac:~/Desktop/a.png .
 ```
