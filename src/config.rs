@@ -1,5 +1,5 @@
 //! Who may do what here. Rights are read from disk for every request, so an edit or a removal applies at once.
-//! `port` and `listen` are read only at the start.
+//! `port`, `listen` and `cable` are read only at the start.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,6 +68,9 @@ pub struct Config {
     pub port: u16,
     #[serde(default = "every_address")]
     pub listen: Ipv4Addr,
+    /// Whether the system instance on Windows sets up the network on a USB-C cable to a Mac.
+    #[serde(default = "yes")]
+    pub cable: bool,
     #[serde(default)]
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
@@ -76,6 +79,10 @@ pub struct Config {
 
 fn every_address() -> Ipv4Addr {
     Ipv4Addr::UNSPECIFIED
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub struct Access(Vec<Group>);
@@ -211,7 +218,7 @@ impl Scope {
                 let (port, suffix) = if self == Scope::System { (4748, "-admin") } else { (4747, "") };
                 let name = clean_name(&hostname()) + suffix;
                 let (groups, peers) = (BTreeMap::new(), BTreeMap::new());
-                let config = Config { name, port, listen: every_address(), groups, peers };
+                let config = Config { name, port, listen: every_address(), cable: true, groups, peers };
                 self.save(&config)?;
                 Ok(config)
             }

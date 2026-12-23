@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod cable;
 mod client;
 mod config;
 mod files;
@@ -89,6 +91,10 @@ enum Action {
     Mcp,
     /// Run in the foreground
     Serve,
+    /// Give the Mac's USB port its usual Windows driver back
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ReleaseCable,
 }
 
 fn main() {
@@ -191,6 +197,8 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
         }
         Action::Mcp => mcp::serve(scope).await?,
         Action::Serve => serve(scope).await?,
+        #[cfg(windows)]
+        Action::ReleaseCable => cable::release(&scope.dir()?)?,
     }
     Ok(0)
 }
@@ -221,6 +229,10 @@ async fn serve(scope: Scope) -> Result<()> {
     #[cfg(windows)]
     if scope == Scope::System && !scope.dir()?.exists() {
         bail!("first make the folder {}, readable only by administrators: the key goes there", scope.dir()?.display());
+    }
+    #[cfg(windows)]
+    if scope == Scope::System && scope.load()?.cable {
+        std::thread::spawn(move || cable::run(scope));
     }
     let result = async { local::serve(scope, node::Node::start(scope).await?).await }.await;
     result.inspect_err(|e| scope.log(&format!("{e:#}")))

@@ -55,7 +55,7 @@ impl Node {
         let me = Me::new(&scope.secret_key()?)?;
         let listener = loop {
             match TcpListener::bind((config.listen, config.port)).await {
-                // The address of a VPN can come up later than this.
+                // The address of a cable or a VPN can come up later than this.
                 Err(e) if e.kind() == ErrorKind::AddrNotAvailable => sleep(Duration::from_secs(1)).await,
                 bound => {
                     let used = || format!("cannot use port {}: change it in config.toml", config.port);
@@ -175,7 +175,7 @@ impl Node {
         let port = u16::from_be_bytes([bytes[48], bytes[49]]);
         let hosts: Vec<_> = bytes[50..].as_chunks::<4>().0.iter().map(|ip| Ipv4Addr::from(*ip).to_string()).collect();
         let dialed = self.me.dial(id, &hosts, port, net::PAIR).await;
-        let (mut stream, _) = dialed.context("cannot connect to that machine: is it on the same network?")?;
+        let (mut stream, _) = dialed.context("cannot connect to that machine: is it on the same network or cable?")?;
         let (secret, hosts) = (BASE32.encode(&bytes[32..48]), own_hosts(config.listen)?);
         send_json(&mut stream.w, &Pair { secret, name: config.name, port: self.port, hosts }).await?;
         let paired: Paired = answer(&mut stream.r).await?;

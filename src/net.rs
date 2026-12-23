@@ -2,6 +2,7 @@
 //! proves that it holds the key the other one saved when they were paired.
 
 use std::{
+    collections::BTreeSet,
     fmt,
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -33,6 +34,8 @@ use crate::{config::hostname, wire::Stream};
 pub const REQUEST: &[u8] = b"reach/2";
 pub const PAIR: &[u8] = b"reach-pair/2";
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
+/// The other end of a cable (see `cable`).
+const CABLE: &str = if cfg!(windows) { "10.77.0.2" } else { "10.77.0.1" };
 const MAX_SILENCE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -129,7 +132,7 @@ impl Me {
         let connector = TlsConnector::from(Arc::new(config));
 
         let mut tries = JoinSet::new();
-        for host in hosts {
+        for host in hosts.iter().map(String::as_str).chain([CABLE]).collect::<BTreeSet<_>>() {
             let (connector, host) = (connector.clone(), host.to_owned());
             tries.spawn(async move {
                 let at = lookup_host((host, port)).await?.find(SocketAddr::is_ipv4).context("it has no address")?;

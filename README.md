@@ -2,7 +2,9 @@
 
 Let agents and people work across your machines, without sharing logins.
 
-Each machine can run commands, copy files, use the screen and reach ports on the other, as far as the other allows. They connect over the local network, or a VPN such as Tailscale if both machines were on it when they were paired.
+Connect a Windows PC and a Mac with a plain USB-C cable, and each can run commands, copy files, use the screen and reach ports on the other, as far as the other allows. Windows' own driver cannot start the network port that an Apple silicon Mac offers on such a cable, so reach brings that link up itself whenever the cable goes in.
+
+Without the cable it uses the local network, or a VPN such as Tailscale if both machines were on it when they were paired. The cable is an ordinary network too, so SSH, file sharing and everything else also work over it.
 
 ## Set up
 
@@ -18,7 +20,9 @@ Put `target/release/reach` on the `PATH`, and keep it running:
 reach serve
 ```
 
-Windows asks whether other machines may connect to it: allow that. On the machine you want to use:
+Windows asks whether other machines may connect to it. Allow that on public networks too, since Windows counts the cable as one. For the cable, the PC also has to keep its admin instance running (see below).
+
+On the machine you want to use:
 
 ```
 reach invite
@@ -82,6 +86,13 @@ folders = ["~/work"]
 ## Worth knowing
 
 - **Screen:** needs [Cua Driver](https://cua.ai/docs/cua-driver) on the machine whose screen you use. On a Mac it also needs Accessibility and Screen Recording, once.
+- **Cable:** reach gives the Mac's USB port Microsoft's own WinUSB driver and sets up a network: the PC is 10.77.0.1 and the Mac 10.77.0.2. To leave the port alone, set `cable = false` in `%ProgramData%\reach\config.toml` and start the admin instance again. After that, `reach --system release-cable` gives the usual driver back.
+- **Mac not found on the cable:** unplug it and plug it back in.
+- **Speed:** most charging cables only carry USB 2, which gives about 40 MB/s. A cable marked 5 Gbps or more lets both ports run as fast as they can.
 - **Network:** each machine listens on TCP port 4747 (4748 for admin) and refuses every caller whose key it does not know. Everything is encrypted with TLS 1.3. `listen` in `config.toml` limits it to one address, once you start reach again.
 - **Moved to another network:** machines find each other by name (`<computer name>.local`) and by the addresses they had when they were paired. If that fails, pair them again.
 - **Git Bash** rewrites arguments that start with `/`. Set `MSYS_NO_PATHCONV=1` there.
+
+---
+
+`vendor/wintun` is [Wintun](https://www.wintun.net) 0.14.1, unmodified, under its own licence.
