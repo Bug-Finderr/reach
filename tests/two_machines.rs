@@ -6,11 +6,13 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, ChildStdout, Command, Output, Stdio},
     sync::atomic::{AtomicU32, Ordering},
     thread::sleep,
     time::{Duration, Instant},
 };
+
+use serde_json::{Value, json};
 
 const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
@@ -149,10 +151,13 @@ fn commands_end_with_their_caller_and_with_its_rights() {
     wait_until_silent(&beta, "called");
 
     let mut caller = reach(&alpha.dir, &["run", "beta", &beat(&beta, "attached")]).spawn().unwrap();
-    wait_until("it runs", || Path::new(&beta.path("attached")).exists());
+    let mut agent = Mcp::start(&alpha);
+    agent.call("run", json!({"machine": "beta", "command": beat(&beta, "job"), "wait": 0}));
+    wait_until("both run", || ["attached", "job"].iter().all(|file| Path::new(&beta.path(file)).exists()));
     beta.ok(&["remove", "alpha"]);
     wait_until("the caller has heard of it", || caller.try_wait().unwrap().is_some_and(|ended| !ended.success()));
     wait_until_silent(&beta, "attached");
+    wait_until_silent(&beta, "job");
     alpha.refused(&["run", "beta", "echo no"], "does not know you");
 }
 
@@ -278,6 +283,95 @@ fn copies_folders_and_only_what_changed() {
         assert_eq!(fs::metadata(beta.path("shared/tree/noise")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::read_link(beta.path("shared/tree/link")).unwrap(), Path::new("deep/0"));
     }
+}
+
+struct Mcp {
+    server: Child,
+    answers: BufReader<ChildStdout>,
+    asked: u64,
+}
+
+impl Mcp {
+    fn start(machine: &Machine) -> Mcp {
+        let mut server = reach(&machine.dir, &["mcp"]);
+        let mut server = server.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let answers = BufReader::new(server.stdout.take().unwrap());
+        let mut mcp = Mcp { server, answers, asked: 0 };
+        mcp.ask("initialize", json!({"protocolVersion": "2025-06-18"}));
+        mcp
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.asked += 1;
+        let message = json!({"jsonrpc": "2.0", "id": self.asked, "method": method, "params": params});
+        writeln!(self.server.stdin.as_mut().unwrap(), "{message}").unwrap();
+        let mut line = String::new();
+        self.answers.read_line(&mut line).unwrap();
+        let mut answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["id"], self.asked);
+        answer["result"].take()
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> String {
+        let result = self.ask("tools/call", json!({"name": tool, "arguments": arguments}));
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+    }
+}
+
+#[test]
+fn agents_run_commands_and_jobs() {
+    let (alpha, _beta) = pair();
+    let mut agent = Mcp::start(&alpha);
+    assert_eq!(agent.ask("tools/list", json!({}))["tools"].as_array().unwrap().len(), 8);
+    assert!(agent.call("machines", json!({})).contains("beta"));
+    assert_eq!(agent.call("run", json!({"machine": "beta", "command": "echo hi"})), "hi");
+    let print = format!("{PYTHON} -c \"print('0123456789' * 300000)\"");
+    let shell = if cfg!(windows) { "cmd" } else { "sh" };
+    let long = agent.call("run", json!({"machine": "beta", "command": print, "shell": shell}));
+    assert!(long.len() < 31_000 && long.matches("left out").count() == 1, "{}", long.len());
+
+    // Another session of the same machine can pick up a job and stop it.
+    let left = agent.call("run", json!({"machine": "beta", "command": "echo started; sleep 60", "wait": 0}));
+    let job: u64 = left.split("still running as job ").nth(1).unwrap().split(';').next().unwrap().parse().unwrap();
+    drop(agent);
+    let mut agent = Mcp::start(&alpha);
+    assert!(agent.call("job", json!({"machine": "beta"})).contains(&format!("{job}: running")));
+    let mut job = |more: Value| {
+        let mut arguments = json!({"machine": "beta", "job": job, "wait": 0});
+        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        agent.call("job", arguments)
+    };
+    wait_until("it prints", || job(json!({})).contains("started"));
+    assert!(job(json!({"stop": true, "wait": 20})).contains("ended with"));
+}
+
+#[test]
+fn agents_read_and_change_files() {
+    let (alpha, beta) = pair();
+    let mut agent = Mcp::start(&alpha);
+    let file = beta.path("agent.txt");
+    let mut edit =
+        |old: &str, new: &str| agent.call("edit", json!({"machine": "beta", "path": file, "old": old, "new": new}));
+    fs::write(&file, "one two one").unwrap();
+    assert!(edit("one", "1").contains("2 times"));
+    edit("two", "2");
+    assert_eq!(fs::read(&file).unwrap(), b"one 2 one");
+    // Windows line ends are kept, though agents write plain ones.
+    fs::write(&file, "a\r\nb\r\nc\r\n").unwrap();
+    edit("a\nb", "x\ny");
+    assert_eq!(fs::read(&file).unwrap(), b"x\r\ny\r\nc\r\n");
+
+    agent.call("write", json!({"machine": "beta", "path": beta.path("new/note"), "content": "written"}));
+    assert_eq!(agent.call("read", json!({"machine": "beta", "path": beta.path("new/note")})), "written");
+    assert!(agent.call("read", json!({"machine": "beta", "path": beta.dir})).contains("shared/"));
+    fs::write(beta.path("big.png"), vec![0; 9 << 20]).unwrap();
+    assert!(agent.call("read", json!({"machine": "beta", "path": beta.path("big.png")})).contains("over 8 MB"));
 }
 
 #[test]

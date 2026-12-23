@@ -21,7 +21,7 @@ use crate::{
     config::{Config, Peer, Right, Scope},
     files,
     net::{self, ANSWER_TIMEOUT, Id, Me, own_hosts},
-    run,
+    run::{self, Jobs},
     wire::{
         Found, Info, Kind, Local, Machine, Pair, Paired, Reader, Request, Status, Stream, Writer, answer, recv,
         recv_json, reply, send, send_json,
@@ -45,6 +45,7 @@ pub struct Node {
     invites: Mutex<Vec<Invite>>,
     /// Held while the config is read, changed and written.
     config: Mutex<()>,
+    jobs: Jobs,
 }
 
 impl Node {
@@ -69,6 +70,7 @@ impl Node {
             changed: broadcast::Sender::new(16),
             invites: Mutex::default(),
             config: Mutex::default(),
+            jobs: Jobs::default(),
         });
         tokio::spawn(node.clone().accept(listener));
         Ok(node)
@@ -194,11 +196,13 @@ impl Node {
 
         let Stream { r, w } = &mut *stream;
         let allowed = match &request {
-            Request::Run(_) | Request::Terminal { .. } => access.check(Right::Run),
+            Request::Run(_) | Request::Terminal { .. } | Request::Start(_) => access.check(Right::Run),
+            Request::Jobs | Request::Output { .. } | Request::Kill { .. } => access.check(Right::Run),
             Request::Connect { .. } => access.check(Right::Forward),
             Request::Info => Ok(()),
             // `access.path` checks these.
-            Request::Put { .. } | Request::Get { .. } => Ok(()),
+            Request::List { .. } | Request::Read { .. } | Request::Write { .. } => Ok(()),
+            Request::Edit { .. } | Request::Put { .. } | Request::Get { .. } => Ok(()),
         };
         if allowed.is_err() {
             return reply(w, allowed).await;
@@ -208,6 +212,32 @@ impl Node {
             Request::Run(run) => run::attached(run, stream).await,
             Request::Terminal { cols, rows } => run::terminal(cols, rows, stream).await,
             Request::Connect { host, port } => connect(&host, port, stream).await,
+            Request::Start(run) => reply(w, self.jobs.start(id, run)).await,
+            Request::Jobs => reply(w, anyhow::Ok(self.jobs.list(id))).await,
+            Request::Output { job, from, wait_ms } => tokio::select! {
+                output = self.jobs.output(id, job, from, Duration::from_millis(wait_ms)) => reply(w, output).await,
+                _ = recv(r) => bail!("the caller went away"),
+            },
+            Request::Kill { job } => reply(w, self.jobs.kill(id, job)).await,
+            Request::List { path } => {
+                let path = access.path(Right::Read, &path);
+                reply(w, blocking(move || files::list(&path?)).await).await
+            }
+            Request::Read { path, from, max } => {
+                let path = access.path(Right::Read, &path);
+                let read = blocking(move || files::read(&path?, from, max)).await;
+                reply(w, read.as_ref().map(|(_, size)| size)).await?;
+                files::send_data(w, &read?.0).await
+            }
+            Request::Write { path, append } => {
+                let data = files::recv_data(r).await;
+                let path = access.path(Right::Write, &path);
+                reply(w, blocking(move || files::write(&path?, &data?, append)).await).await
+            }
+            Request::Edit { path, old, new, all } => {
+                let path = access.path(Right::Read, &path).and_then(|_| access.path(Right::Write, &path));
+                reply(w, blocking(move || files::edit(&path?, &old, &new, all)).await).await
+            }
             Request::Put { path, name } => {
                 let as_folder = path.ends_with(['/', '\\']);
                 let path = access.path(Right::Write, &path);
@@ -275,6 +305,7 @@ impl Node {
 
     /// Ends all that runs under a machine's old rights.
     fn hang_up(&self, id: Id) {
+        self.jobs.kill_all(id);
         let _ = self.changed.send(id);
     }
 
@@ -314,6 +345,10 @@ fn unknown(machine: &str) -> String {
 async fn changed(changes: &mut broadcast::Receiver<Id>, id: Id) {
     // Missing some of many changes counts as one, to be safe.
     while changes.recv().await.is_ok_and(|other| other != id) {}
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await?
 }
 
 /// Takes as long for a wrong secret as for the right one.
@@ -367,12 +402,17 @@ pub async fn pipe_tcp(tcp: TcpStream, Stream { r, w }: &mut Stream) -> Result<()
     Ok(())
 }
 
-/// The request in one line for the log.
+/// The request in one line for the log, without the content of files.
 fn describe(request: &Request) -> String {
     let text = match request {
         Request::Run(run) => format!("run {}", run.command),
+        Request::Start(run) => format!("start {}", run.command),
+        Request::Write { path, .. } => format!("write {path}"),
+        Request::Edit { path, .. } => format!("edit {path}"),
         Request::Put { path, name } => format!("put {name} in {path}"),
         Request::Get { path } => format!("get {path}"),
+        Request::Read { path, .. } => format!("read {path}"),
+        Request::List { path } => format!("list {path}"),
         other => format!("{other:?}").to_lowercase(),
     };
     text.replace(char::is_control, " ").chars().take(500).collect()

@@ -1,8 +1,9 @@
-//! What the command line does on other machines.
+//! What the command line and the MCP server do on other machines.
 
 use std::fmt::Write;
 
 use anyhow::{Result, bail};
+use serde::de::DeserializeOwned;
 use tokio::{
     net::{TcpListener, TcpStream},
     time::{Duration, sleep, timeout},
@@ -15,6 +16,22 @@ use crate::{
     node::pipe_tcp,
     wire::{Copied, Found, Info, Local, Request, Status, answer},
 };
+
+pub async fn ask<T: DeserializeOwned>(scope: Scope, machine: &str, request: &Request) -> Result<T> {
+    answer(&mut open(scope, machine, request).await?.r).await
+}
+
+pub async fn read(scope: Scope, machine: &str, path: &str, from: u64, max: u64) -> Result<(Vec<u8>, u64)> {
+    let mut stream = open(scope, machine, &Request::Read { path: path.into(), from, max }).await?;
+    let size = answer(&mut stream.r).await?;
+    Ok((files::recv_data(&mut stream.r).await?, size))
+}
+
+pub async fn write(scope: Scope, machine: &str, path: &str, data: &[u8], append: bool) -> Result<()> {
+    let mut stream = open(scope, machine, &Request::Write { path: path.into(), append }).await?;
+    files::send_data(&mut stream.w, data).await?;
+    answer(&mut stream.r).await
+}
 
 /// `machine:path`, or None for a path on this machine. A single letter before the colon is a Windows drive.
 pub fn split(place: &str) -> Option<(&str, &str)> {

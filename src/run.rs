@@ -1,10 +1,12 @@
-//! Running commands for other machines: attached, or in a terminal.
+//! Running commands for other machines: attached, in a terminal, or as jobs that outlive the connection.
 
 use std::{
+    collections::{BTreeMap, VecDeque},
     io::{Read, Write},
     path::Path,
     process::Stdio,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -12,20 +14,27 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command as Process},
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::timeout,
 };
 
 use crate::{
     config::{expand, home},
-    wire::{Command, Exit, Kind, Resize, Run, Stream, Writer, recv, reply, send, send_json},
+    files::whole_characters,
+    net::Id,
+    wire::{Command, Exit, JobInfo, Kind, Output, Resize, Run, Stream, Writer, recv, reply, send, send_json},
 };
 
 const CHUNK: usize = 64 << 10;
 /// Frames of input to hold for a command that does not read it. Only by reading on is a caller who leaves noticed.
 const INPUT_QUEUE: usize = 512;
+const JOB_MEMORY: usize = 4 << 20;
+const JOBS_KEPT: usize = 100;
 /// How long to wait for more output after a command ends, while something it started still holds the pipe.
 const DRAIN: Duration = Duration::from_millis(500);
+/// How long a stopped job on a Mac or Linux gets to tidy up.
+#[cfg(unix)]
+const GRACE: Duration = Duration::from_secs(3);
 
 fn process(command: &Command) -> Result<Process> {
     let (line, shell) = match command {
@@ -196,23 +205,36 @@ fn pump(mut from: impl AsyncRead + Unpin + Send + 'static, kind: Kind, to: Chunk
     });
 }
 
-async fn pass_on(w: &mut Writer, (kind, data): (Kind, Vec<u8>)) -> Result<()> {
-    send(w, kind, &data).await?;
-    Ok(w.flush().await?)
+enum Sink<'a> {
+    Caller(&'a mut Writer),
+    Job(&'a Job),
 }
 
-async fn follow(child: &mut Child, w: &mut Writer) -> Result<i32> {
+impl Sink<'_> {
+    async fn put(&mut self, (kind, data): (Kind, Vec<u8>)) -> Result<()> {
+        match self {
+            Sink::Caller(w) => {
+                send(w, kind, &data).await?;
+                w.flush().await?;
+            }
+            Sink::Job(job) => job.output.lock().unwrap().push(&data),
+        }
+        Ok(())
+    }
+}
+
+async fn follow(child: &mut Child, mut sink: Sink<'_>) -> Result<i32> {
     let (tx, mut rx) = mpsc::channel(16);
     pump(child.stdout.take().context("no output")?, Kind::Data, tx.clone());
     pump(child.stderr.take().context("no output")?, Kind::Stderr, tx);
     let status = loop {
         tokio::select! {
-            Some(chunk) = rx.recv() => pass_on(w, chunk).await?,
+            Some(chunk) = rx.recv() => sink.put(chunk).await?,
             status = child.wait() => break status?,
         }
     };
     while let Ok(Some(chunk)) = timeout(DRAIN, rx.recv()).await {
-        pass_on(w, chunk).await?;
+        sink.put(chunk).await?;
     }
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
@@ -244,12 +266,135 @@ pub async fn attached(run: Run, Stream { r, w }: &mut Stream) -> Result<()> {
         }
     };
     let code = tokio::select! {
-        code = follow(&mut child, w) => code?,
+        code = follow(&mut child, Sink::Caller(w)) => code?,
         () = reading => bail!("the caller went away"),
         () = feeding => bail!("the caller went away"),
     };
     stop.0 = None;
     send_json(w, &Exit { code }).await
+}
+
+struct Job {
+    owner: Id,
+    command: String,
+    began: Instant,
+    output: Mutex<Tail>,
+    exit: watch::Sender<Option<i32>>,
+    tree: Tree,
+}
+
+impl Job {
+    async fn ended(&self, within: Duration) -> Option<i32> {
+        let _ = timeout(within, self.exit.subscribe().wait_for(Option::is_some)).await;
+        *self.exit.borrow()
+    }
+}
+
+#[derive(Default)]
+struct Tail {
+    data: VecDeque<u8>,
+    end: u64,
+}
+
+impl Tail {
+    fn push(&mut self, data: &[u8]) {
+        self.data.extend(data);
+        self.end += data.len() as u64;
+        self.data.drain(..self.data.len().saturating_sub(JOB_MEMORY));
+    }
+
+    fn read(&self, from: u64, exit: Option<i32>) -> Output {
+        let start = self.end - self.data.len() as u64;
+        let at = from.clamp(start, self.end);
+        let mut bytes: Vec<u8> = self.data.iter().skip((at - start) as usize).take(1 << 20).copied().collect();
+        if exit.is_none() || at + (bytes.len() as u64) < self.end {
+            bytes.truncate(whole_characters(&bytes));
+        }
+        let next = at + bytes.len() as u64;
+        Output {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            next,
+            lost: at.saturating_sub(from),
+            exit: exit.filter(|_| next == self.end),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Jobs(Mutex<(u64, BTreeMap<u64, Arc<Job>>)>);
+
+impl Jobs {
+    pub fn start(&self, owner: Id, run: Run) -> Result<u64> {
+        let (mut child, tree) = spawn(&run)?;
+        drop(child.stdin.take());
+        let job = Arc::new(Job {
+            owner,
+            command: run.command.to_string(),
+            began: Instant::now(),
+            output: Mutex::default(),
+            exit: watch::Sender::new(None),
+            tree,
+        });
+        let (last, jobs) = &mut *self.0.lock().unwrap();
+        *last += 1;
+        jobs.insert(*last, job.clone());
+        while jobs.len() > JOBS_KEPT
+            && let Some(id) = jobs.iter().find(|(_, j)| j.exit.borrow().is_some()).map(|(id, _)| *id)
+        {
+            jobs.remove(&id);
+        }
+        tokio::spawn(async move {
+            let code = follow(&mut child, Sink::Job(&job)).await.unwrap_or(-1);
+            job.exit.send_replace(Some(code));
+        });
+        Ok(*last)
+    }
+
+    fn get(&self, owner: Id, id: u64) -> Result<Arc<Job>> {
+        let jobs = self.0.lock().unwrap();
+        jobs.1.get(&id).filter(|j| j.owner == owner).cloned().with_context(|| format!("there is no job {id}"))
+    }
+
+    pub fn list(&self, owner: Id) -> Vec<JobInfo> {
+        let jobs = self.0.lock().unwrap();
+        let mine = jobs.1.iter().filter(|(_, j)| j.owner == owner);
+        mine.map(|(id, j)| JobInfo {
+            job: *id,
+            command: j.command.clone(),
+            seconds: j.began.elapsed().as_secs(),
+            exit: *j.exit.borrow(),
+        })
+        .collect()
+    }
+
+    pub async fn output(&self, owner: Id, id: u64, from: u64, wait: Duration) -> Result<Output> {
+        let job = self.get(owner, id)?;
+        let exit = job.ended(wait).await;
+        Ok(job.output.lock().unwrap().read(from, exit))
+    }
+
+    pub fn kill(&self, owner: Id, id: u64) -> Result<()> {
+        self.get(owner, id).map(stop)
+    }
+
+    pub fn kill_all(&self, owner: Id) {
+        self.0.lock().unwrap().1.values().filter(|j| j.owner == owner).cloned().for_each(stop);
+    }
+}
+
+fn stop(job: Arc<Job>) {
+    // What a finished job left running was meant to stay.
+    if job.exit.borrow().is_some() {
+        return;
+    }
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            unsafe { libc::killpg(job.tree.0, libc::SIGTERM) };
+            job.ended(GRACE).await;
+        }
+        job.tree.kill();
+    });
 }
 
 pub async fn terminal(cols: u16, rows: u16, Stream { r, w }: &mut Stream) -> Result<()> {

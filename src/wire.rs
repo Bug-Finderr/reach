@@ -140,6 +140,37 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
+    /// Runs as a job, which outlives the connection.
+    Start(Run),
+    Jobs,
+    /// Asks for output from byte `from` on, and waits up to `wait_ms` for the job to end.
+    Output {
+        job: u64,
+        from: u64,
+        wait_ms: u64,
+    },
+    Kill {
+        job: u64,
+    },
+    List {
+        path: String,
+    },
+    /// The answer is the size of the whole file, and then the part asked for.
+    Read {
+        path: String,
+        from: u64,
+        max: u64,
+    },
+    Write {
+        path: String,
+        append: bool,
+    },
+    Edit {
+        path: String,
+        old: String,
+        new: String,
+        all: bool,
+    },
     Put {
         path: String,
         name: String,
@@ -170,6 +201,31 @@ pub struct Info {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Exit {
     pub code: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Output {
+    pub text: String,
+    pub next: u64,
+    /// Bytes missing before `text`, dropped because the job printed too much.
+    pub lost: u64,
+    pub exit: Option<i32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub job: u64,
+    pub command: String,
+    pub seconds: u64,
+    pub exit: Option<i32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Item {
+    pub name: String,
+    pub folder: bool,
+    pub size: u64,
+    pub modified: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

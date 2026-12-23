@@ -38,6 +38,15 @@ reach copy mac:~/Desktop/a.png .
 reach forward mac 3000              # the Mac's port 3000, here
 ```
 
+For an agent, add it as an MCP server:
+
+```
+claude mcp add --scope user reach -- reach mcp
+codex mcp add reach -- reach mcp
+```
+
+The agent gets `machines`, `run`, `job`, `read`, `write`, `edit`, `copy` and `forward`. A command that takes long becomes a job, which goes on if the connection drops.
+
 ## Who may do what
 
 Each machine decides for itself. The levels are:

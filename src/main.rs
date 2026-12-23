@@ -2,6 +2,7 @@ mod client;
 mod config;
 mod files;
 mod local;
+mod mcp;
 mod net;
 mod node;
 mod run;
@@ -14,6 +15,7 @@ use clap::{Parser, Subcommand};
 use tokio::{io::AsyncWriteExt, sync::mpsc};
 
 use config::Scope;
+use files::whole_characters;
 use wire::{Exit, Kind, Local, Request, Resize, Run, Stream, answer, recv, send, send_json};
 
 /// Let agents and people work across your machines, without sharing logins.
@@ -72,6 +74,8 @@ enum Action {
         /// 3000, 8080:3000, or 8080:host:3000 (local:remote)
         port: String,
     },
+    /// Serve these tools to an agent over MCP
+    Mcp,
     /// Run in the foreground
     Serve,
 }
@@ -153,6 +157,7 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
             println!("127.0.0.1:{at} reaches {host}:{remote} from {machine}. Press Ctrl+C to stop.");
             std::future::pending::<()>().await;
         }
+        Action::Mcp => mcp::serve(scope).await?,
         Action::Serve => serve(scope).await?,
     }
     Ok(0)
@@ -207,13 +212,6 @@ fn input(raw: bool) -> mpsc::Receiver<Vec<u8>> {
         }
     });
     rx
-}
-
-/// How much of `text` to show now, so that a character cut off at its end stays whole in the next part.
-fn whole_characters(text: &[u8]) -> usize {
-    let last = text.utf8_chunks().last().map_or(&[][..], |chunk| chunk.invalid());
-    let unfinished = std::str::from_utf8(last).is_err_and(|e| e.error_len().is_none());
-    text.len() - if unfinished { last.len() } else { 0 }
 }
 
 /// `held` keeps the start of a character whose end is still on its way.

@@ -1,9 +1,9 @@
-//! Copying files and folders. Each end of a copy runs either `send_tree` or `recv_tree`.
+//! Reading, editing and copying files. Each end of a copy runs either `send_tree` or `recv_tree`.
 
 use std::{
     collections::{HashSet, VecDeque},
     fs::{self, File},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -19,8 +19,10 @@ use tokio::{
 };
 
 use crate::config::is_private;
-use crate::wire::{Copied, HEAD, Kind, Reader, Writer, answer, head, read_head, recv, reply, send, send_json};
+use crate::wire::{Copied, HEAD, Item, Kind, Reader, Writer, answer, head, read_head, recv, reply, send, send_json};
 
+const MAX_TEXT: usize = 32 << 20;
+const CHUNK: usize = 1 << 20;
 const BLOCK: usize = 4 << 20;
 /// A block can go a little over, by the end of its last file.
 const MAX_BLOCK: usize = BLOCK + (64 << 10);
@@ -30,6 +32,82 @@ const OPENED_AT_ONCE: usize = 16;
 /// On Windows, making a file and moving it to its place take far longer than its content.
 const WRITTEN_AT_ONCE: usize = 16;
 const ENTRIES_PER_MESSAGE: usize = 5000;
+
+pub fn list(path: &Path) -> Result<Vec<Item>> {
+    let mut items = Vec::new();
+    for entry in fs::read_dir(path).with_context(|| format!("cannot open {}", path.display()))? {
+        let entry = entry?;
+        let Ok(meta) = fs::metadata(entry.path()).or_else(|_| entry.metadata()) else { continue };
+        items.push(Item {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            folder: meta.is_dir(),
+            size: meta.len(),
+            modified: meta
+                .modified()
+                .ok()
+                .and_then(|t| jiff::Timestamp::try_from(t).ok())
+                .map_or_else(String::new, |t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        });
+    }
+    items.sort_by(|a, b| (!a.folder, &a.name).cmp(&(!b.folder, &b.name)));
+    Ok(items)
+}
+
+pub fn read(path: &Path, from: u64, max: u64) -> Result<(Vec<u8>, u64)> {
+    let meta = path.metadata().with_context(|| format!("cannot open {}", path.display()))?;
+    if meta.is_dir() {
+        bail!("{} is a folder", path.display());
+    }
+    // Opening a pipe or a device could wait forever.
+    if !meta.is_file() {
+        bail!("{} is not a file", path.display());
+    }
+    let mut file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut data = Vec::new();
+    file.take(max.min(MAX_TEXT as u64)).read_to_end(&mut data)?;
+    Ok((data, meta.len()))
+}
+
+/// How much of `text` to show now, so that a character cut off at its end stays whole in the next part.
+pub fn whole_characters(text: &[u8]) -> usize {
+    let last = text.utf8_chunks().last().map_or(&[][..], |chunk| chunk.invalid());
+    let unfinished = std::str::from_utf8(last).is_err_and(|e| e.error_len().is_none());
+    text.len() - if unfinished { last.len() } else { 0 }
+}
+
+pub fn write(path: &Path, data: &[u8], append: bool) -> Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    // In place, so that the file keeps its owner, its rights and the links to it.
+    let opened = fs::OpenOptions::new().create(true).write(true).append(append).truncate(!append).open(path);
+    Ok(opened.with_context(|| format!("cannot write {}", path.display()))?.write_all(data)?)
+}
+
+pub fn edit(path: &Path, old: &str, new: &str, all: bool) -> Result<usize> {
+    let (text, size) = read(path, 0, u64::MAX)?;
+    if size > MAX_TEXT as u64 {
+        bail!("{} is over {} MB: `run` something there that changes it", path.display(), MAX_TEXT >> 20);
+    }
+    let text = String::from_utf8(text).ok().context("not a text file")?;
+    // Callers write plain line ends, whatever the file has.
+    let exact = old.contains('\n') && text.contains(old);
+    let (old, new) = match text.contains("\r\n") && !exact && !old.contains('\r') && !new.contains('\r') {
+        true => (&*old.replace('\n', "\r\n"), &*new.replace('\n', "\r\n")),
+        false => (old, new),
+    };
+    let found = if old.is_empty() { 0 } else { text.matches(old).count() };
+    match found {
+        0 => bail!("the text to replace is not in {}", path.display()),
+        2.. if !all => {
+            bail!("the text to replace is in {} {found} times: add more around it, or replace all", path.display())
+        }
+        _ => {}
+    }
+    write(path, text.replace(old, new).as_bytes(), false)?;
+    Ok(found)
+}
 
 fn temp_beside(path: &Path) -> Result<(File, PathBuf)> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -494,6 +572,26 @@ fn link(to: &str, path: &Path) -> std::io::Result<()> {
     }
 }
 
+pub async fn recv_data(r: &mut Reader) -> Result<Vec<u8>> {
+    let mut all = Vec::new();
+    loop {
+        match recv(r).await?.context("the other machine went away")? {
+            (Kind::Data, data) if all.len() + data.len() <= MAX_TEXT => all.extend(data),
+            (Kind::Data, _) => bail!("too large: copy it as a file instead"),
+            (Kind::Eof, _) => return Ok(all),
+            (kind, _) => bail!("unexpected {kind:?} message"),
+        }
+    }
+}
+
+pub async fn send_data(w: &mut Writer, data: &[u8]) -> Result<()> {
+    for part in data.chunks(CHUNK) {
+        send(w, Kind::Data, part).await?;
+    }
+    send(w, Kind::Eof, &[]).await?;
+    Ok(w.flush().await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,13 +614,6 @@ mod tests {
 
     fn entry(path: &str, what: What) -> Entry {
         Entry { path: path.into(), what, time: 1_700_000_000_000 }
-    }
-
-    fn names(folder: &Path) -> Vec<String> {
-        let entries = fs::read_dir(folder).unwrap();
-        let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        names.sort();
-        names
     }
 
     #[tokio::test]
@@ -561,11 +652,11 @@ mod tests {
         ];
         let ended = receive(&to, "in", entries, &[&frames[..], &[(Kind::Data, b"half")]].concat()).await;
         assert!(ended.unwrap_err().to_string().contains("broke off"));
-        let mut left = names(&to.join("in"));
+        let mut left: Vec<_> = list(&to.join("in")).unwrap().into_iter().map(|i| i.name).collect();
         left.retain(|name| name != "no-such-date"); // possible on some systems
         assert_eq!(left, ["cut", "good"]);
         assert_eq!(fs::read(to.join("in/cut")).unwrap(), b"as it was");
-        assert!(names(&outside).is_empty() && !base.join("planted").exists() && !to.join("planted").exists());
+        assert!(list(&outside).unwrap().is_empty() && !base.join("planted").exists() && !to.join("planted").exists());
 
         for name in ["..", "../outside", "in/deeper", "/planted", ""] {
             assert!(receive(&to, name, vec![entry("", file())], &frames[4..]).await.is_err(), "{name}");
