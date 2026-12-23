@@ -3,11 +3,16 @@
 use std::fmt::Write;
 
 use anyhow::{Result, bail};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::{Duration, sleep, timeout},
+};
 
 use crate::{
     config::{Scope, expand},
     files,
     local::{self, open},
+    node::pipe_tcp,
     wire::{Copied, Found, Info, Local, Request, Status, answer},
 };
 
@@ -45,6 +50,38 @@ pub async fn copy(scope: Scope, from: &str, to: &str) -> Result<Copied> {
         (Some(_), Some(_)) => bail!("one side must be on this machine"),
         (None, None) => bail!("one side must be on another machine, like `mac:~/Downloads`"),
     }
+}
+
+pub async fn forward(scope: Scope, machine: String, host: String, port: u16, local: Option<u16>) -> Result<u16> {
+    let wanted = local.unwrap_or(port);
+    // The system may let this take 127.0.0.1 away from a server that listens on every address.
+    let taken = timeout(Duration::from_millis(200), TcpStream::connect(("127.0.0.1", wanted))).await;
+    let listener = match TcpListener::bind(("127.0.0.1", wanted)).await {
+        Ok(listener) if !matches!(taken, Ok(Ok(_))) => listener,
+        _ if local.is_some() => bail!("port {wanted} is taken"),
+        _ => TcpListener::bind(("127.0.0.1", 0)).await?,
+    };
+    let at = listener.local_addr()?.port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let (machine, host) = (machine.clone(), host.clone());
+            tokio::spawn(async move {
+                let joined = async {
+                    let mut stream = open(scope, &machine, &Request::Connect { host, port }).await?;
+                    answer::<()>(&mut stream.r).await?;
+                    pipe_tcp(tcp, &mut stream).await
+                };
+                if let Err(e) = joined.await {
+                    eprintln!("forward to {machine}: {e:#}");
+                }
+            });
+        }
+    });
+    Ok(at)
 }
 
 pub async fn status(scope: Scope) -> Result<String> {

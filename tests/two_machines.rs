@@ -3,8 +3,8 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
-    net::TcpListener,
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::atomic::{AtomicU32, Ordering},
@@ -278,6 +278,33 @@ fn copies_folders_and_only_what_changed() {
         assert_eq!(fs::metadata(beta.path("shared/tree/noise")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::read_link(beta.path("shared/tree/link")).unwrap(), Path::new("deep/0"));
     }
+}
+
+#[test]
+fn forwards_ports() {
+    let (alpha, _beta) = pair();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for tcp in server.incoming() {
+            let mut tcp = tcp.unwrap();
+            let mut line = String::new();
+            let _ = BufReader::new(tcp.try_clone().unwrap()).read_line(&mut line);
+            let _ = tcp.write_all(format!("got {line}").as_bytes());
+        }
+    });
+    alpha.refused(&["forward", "beta", &format!("{port}:{port}")], "is taken");
+    let mut forward = reach(&alpha.dir, &["forward", "beta", &port.to_string()]);
+    let mut forward = forward.stdout(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    BufReader::new(forward.stdout.take().unwrap()).read_line(&mut said).unwrap();
+    let local: u16 = said.split([':', ' ']).nth(1).unwrap().parse().unwrap();
+    let mut tcp = TcpStream::connect(("127.0.0.1", local)).unwrap();
+    tcp.write_all(b"ping\n").unwrap();
+    let mut line = String::new();
+    let answered = BufReader::new(tcp).read_line(&mut line);
+    let _ = (forward.kill(), forward.wait());
+    assert!(local != port && answered.is_ok() && line == "got ping\n", "{said}{answered:?} {line}");
 }
 
 #[test]

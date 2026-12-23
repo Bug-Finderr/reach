@@ -2,7 +2,7 @@
 
 Let agents and people work across your machines, without sharing logins.
 
-Each machine can run commands and copy files on the other, as far as the other allows. They connect over the local network, or a VPN such as Tailscale if both machines were on it when they were paired.
+Each machine can run commands, copy files and reach ports on the other, as far as the other allows. They connect over the local network, or a VPN such as Tailscale if both machines were on it when they were paired.
 
 ## Set up
 
@@ -35,6 +35,7 @@ reach run mac git status            # several arguments run exactly as given
 reach shell mac                     # a terminal
 reach copy project mac:~/work/      # files or folders, only what changed
 reach copy mac:~/Desktop/a.png .
+reach forward mac 3000              # the Mac's port 3000, here
 ```
 
 ## Who may do what
@@ -58,7 +59,7 @@ reach remove laptop                 # forget it
 
 Admin is a second instance with its own key and its own pairing, so user access never turns into admin access by itself. Keep it running with `sudo reach --system serve` and pair it with `sudo reach --system invite`. On Windows, use an administrator's terminal for both, and first make the folder `%ProgramData%\reach`, readable only by administrators, since the key goes there.
 
-Your own groups go in `config.toml`, in `%LOCALAPPDATA%\reach` or `~/.config/reach`, and apply from the next request. Rights are `run`, `read` and `write`, and `folders` limits reading and writing. A group that can `run` commands can reach every file the person can, whatever `folders` says.
+Your own groups go in `config.toml`, in `%LOCALAPPDATA%\reach` or `~/.config/reach`, and apply from the next request. Rights are `run`, `read`, `write` and `forward`, and `folders` limits reading and writing. A group that can `run` commands can reach every file the person can, whatever `folders` says.
 
 ```toml
 [groups.agents]

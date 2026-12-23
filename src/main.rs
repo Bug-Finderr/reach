@@ -66,6 +66,12 @@ enum Action {
     Shell { machine: String },
     /// Copy files or folders: write the other side as machine:path
     Copy { from: String, to: String },
+    /// Bring a port from another machine to this one
+    Forward {
+        machine: String,
+        /// 3000, 8080:3000, or 8080:host:3000 (local:remote)
+        port: String,
+    },
     /// Run in the foreground
     Serve,
 }
@@ -133,6 +139,19 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
                 copied.bytes as f64 / 1e6 / seconds
             );
             return Ok(i32::from(!copied.problems.is_empty()));
+        }
+        Action::Forward { machine, port } => {
+            let parts: Vec<&str> = port.split(':').collect();
+            let (local, host, remote) = match parts[..] {
+                [port] => (None, "127.0.0.1", port),
+                [local, port] => (Some(local), "127.0.0.1", port),
+                [local, host, port] => (Some(local), host, port),
+                _ => bail!("write the port as 3000, 8080:3000 or 8080:host:3000"),
+            };
+            let local = local.map(str::parse).transpose()?;
+            let at = client::forward(scope, machine.clone(), host.into(), remote.parse()?, local).await?;
+            println!("127.0.0.1:{at} reaches {host}:{remote} from {machine}. Press Ctrl+C to stop.");
+            std::future::pending::<()>().await;
         }
         Action::Serve => serve(scope).await?,
     }

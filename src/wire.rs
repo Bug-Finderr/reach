@@ -147,6 +147,10 @@ pub enum Request {
     Get {
         path: String,
     },
+    Connect {
+        host: String,
+        port: u16,
+    },
 }
 
 /// Sent as JSON among a terminal's input.

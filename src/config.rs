@@ -30,6 +30,7 @@ pub enum Right {
     Run,
     Read,
     Write,
+    Forward,
 }
 
 impl fmt::Display for Right {
@@ -245,7 +246,7 @@ impl Config {
         use Right::*;
         let can = match name {
             "view" => [Read].into(),
-            _ if name == scope.full() => [Run, Read, Write].into(),
+            _ if name == scope.full() => [Run, Read, Write, Forward].into(),
             "admin" => bail!("admin access belongs to the system instance: use --system, as an administrator"),
             _ => bail!("there is no group called `{name}`"),
         };

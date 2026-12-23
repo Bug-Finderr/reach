@@ -23,8 +23,8 @@ use crate::{
     net::{self, ANSWER_TIMEOUT, Id, Me, own_hosts},
     run,
     wire::{
-        Found, Info, Local, Machine, Pair, Paired, Reader, Request, Status, Stream, Writer, answer, recv_json, reply,
-        send_json,
+        Found, Info, Kind, Local, Machine, Pair, Paired, Reader, Request, Status, Stream, Writer, answer, recv,
+        recv_json, reply, send, send_json,
     },
 };
 
@@ -195,6 +195,7 @@ impl Node {
         let Stream { r, w } = &mut *stream;
         let allowed = match &request {
             Request::Run(_) | Request::Terminal { .. } => access.check(Right::Run),
+            Request::Connect { .. } => access.check(Right::Forward),
             Request::Info => Ok(()),
             // `access.path` checks these.
             Request::Put { .. } | Request::Get { .. } => Ok(()),
@@ -206,6 +207,7 @@ impl Node {
             Request::Info => reply(w, anyhow::Ok(self.info(access.rights()))).await,
             Request::Run(run) => run::attached(run, stream).await,
             Request::Terminal { cols, rows } => run::terminal(cols, rows, stream).await,
+            Request::Connect { host, port } => connect(&host, port, stream).await,
             Request::Put { path, name } => {
                 let as_folder = path.ends_with(['/', '\\']);
                 let path = access.path(Right::Write, &path);
@@ -329,6 +331,40 @@ async fn relay(from: &mut Reader, to: &mut Writer) -> Result<()> {
         to.write_all(&buf[..n]).await?;
         to.flush().await?;
     }
+}
+
+async fn connect(host: &str, port: u16, stream: &mut Stream) -> Result<()> {
+    let tcp = timeout(ANSWER_TIMEOUT, TcpStream::connect((host, port))).await;
+    let tcp = tcp.map_err(Into::into).flatten().with_context(|| format!("cannot reach {host}:{port}"));
+    reply(&mut stream.w, tcp.as_ref().map(drop)).await?;
+    pipe_tcp(tcp?, stream).await
+}
+
+pub async fn pipe_tcp(tcp: TcpStream, Stream { r, w }: &mut Stream) -> Result<()> {
+    tcp.set_nodelay(true)?;
+    let (mut from, mut to) = tcp.into_split();
+    let up = async {
+        let mut buf = vec![0; 256 << 10];
+        loop {
+            let n = from.read(&mut buf).await?;
+            send(w, if n == 0 { Kind::Eof } else { Kind::Data }, &buf[..n]).await?;
+            w.flush().await?;
+            if n == 0 {
+                return anyhow::Ok(());
+            }
+        }
+    };
+    let down = async {
+        loop {
+            match recv(r).await?.context("the other side went away")? {
+                (Kind::Data, data) => to.write_all(&data).await?,
+                (Kind::Eof, _) => return Ok(to.shutdown().await?),
+                (kind, _) => bail!("unexpected {kind:?} message"),
+            }
+        }
+    };
+    tokio::try_join!(up, down)?;
+    Ok(())
 }
 
 /// The request in one line for the log.
