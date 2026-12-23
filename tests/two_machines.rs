@@ -328,7 +328,7 @@ impl Drop for Mcp {
 fn agents_run_commands_and_jobs() {
     let (alpha, _beta) = pair();
     let mut agent = Mcp::start(&alpha);
-    assert_eq!(agent.ask("tools/list", json!({}))["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(agent.ask("tools/list", json!({}))["tools"].as_array().unwrap().len(), 9);
     assert!(agent.call("machines", json!({})).contains("beta"));
     assert_eq!(agent.call("run", json!({"machine": "beta", "command": "echo hi"})), "hi");
     let print = format!("{PYTHON} -c \"print('0123456789' * 300000)\"");

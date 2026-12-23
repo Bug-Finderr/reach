@@ -6,6 +6,7 @@ mod mcp;
 mod net;
 mod node;
 mod run;
+mod screen;
 mod wire;
 
 use std::io::{IsTerminal, Read, Write, stderr, stdin, stdout};
@@ -73,6 +74,16 @@ enum Action {
         machine: String,
         /// 3000, 8080:3000, or 8080:host:3000 (local:remote)
         port: String,
+    },
+    /// Use a screen: list the tools, or call one with JSON arguments
+    Screen {
+        machine: String,
+        tool: Option<String>,
+        #[arg(default_value = "{}")]
+        arguments: String,
+        /// Save a returned picture here
+        #[arg(short, long)]
+        out: Option<String>,
     },
     /// Serve these tools to an agent over MCP
     Mcp,
@@ -156,6 +167,27 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
             let at = client::forward(scope, machine.clone(), host.into(), remote.parse()?, local).await?;
             println!("127.0.0.1:{at} reaches {host}:{remote} from {machine}. Press Ctrl+C to stop.");
             std::future::pending::<()>().await;
+        }
+        Action::Screen { machine, tool, arguments, out } => {
+            let arguments = serde_json::from_str(&arguments).context("the arguments are not JSON")?;
+            let mut cua = screen::Cua::open(local::open(scope, &machine, &Request::Screen).await?).await?;
+            let result = cua.call(tool.as_deref(), arguments).await?;
+            let mut saved = false;
+            for part in result["content"].as_array().into_iter().flatten() {
+                match (part["data"].as_str(), &out) {
+                    (Some(picture), Some(out)) => {
+                        std::fs::write(out, data_encoding::BASE64.decode(picture.as_bytes())?)?;
+                        println!("saved {out}");
+                        saved = true;
+                    }
+                    (Some(_), None) => println!("[a picture: save it with --out]"),
+                    (None, _) => println!("{}", part["text"].as_str().unwrap_or_default()),
+                }
+            }
+            if out.is_some() && !saved {
+                bail!("no picture came back");
+            }
+            return Ok(i32::from(result["isError"] == true));
         }
         Action::Mcp => mcp::serve(scope).await?,
         Action::Serve => serve(scope).await?,

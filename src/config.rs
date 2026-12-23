@@ -30,6 +30,9 @@ pub enum Right {
     Run,
     Read,
     Write,
+    /// Only seeing it. `Control` is the mouse and keyboard.
+    Screen,
+    Control,
     Forward,
 }
 
@@ -245,8 +248,8 @@ impl Config {
         }
         use Right::*;
         let can = match name {
-            "view" => [Read].into(),
-            _ if name == scope.full() => [Run, Read, Write, Forward].into(),
+            "view" => [Read, Screen].into(),
+            _ if name == scope.full() => [Run, Read, Write, Screen, Control, Forward].into(),
             "admin" => bail!("admin access belongs to the system instance: use --system, as an administrator"),
             _ => bail!("there is no group called `{name}`"),
         };

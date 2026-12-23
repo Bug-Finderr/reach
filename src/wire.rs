@@ -182,6 +182,8 @@ pub enum Request {
         host: String,
         port: u16,
     },
+    /// Lines of MCP to and from Cua Driver.
+    Screen,
 }
 
 /// Sent as JSON among a terminal's input.

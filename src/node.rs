@@ -22,6 +22,7 @@ use crate::{
     files,
     net::{self, ANSWER_TIMEOUT, Id, Me, own_hosts},
     run::{self, Jobs},
+    screen,
     wire::{
         Found, Info, Kind, Local, Machine, Pair, Paired, Reader, Request, Status, Stream, Writer, answer, recv,
         recv_json, reply, send, send_json,
@@ -199,6 +200,7 @@ impl Node {
             Request::Run(_) | Request::Terminal { .. } | Request::Start(_) => access.check(Right::Run),
             Request::Jobs | Request::Output { .. } | Request::Kill { .. } => access.check(Right::Run),
             Request::Connect { .. } => access.check(Right::Forward),
+            Request::Screen => access.check(Right::Screen).or_else(|_| access.check(Right::Control)),
             Request::Info => Ok(()),
             // `access.path` checks these.
             Request::List { .. } | Request::Read { .. } | Request::Write { .. } => Ok(()),
@@ -211,6 +213,7 @@ impl Node {
             Request::Info => reply(w, anyhow::Ok(self.info(access.rights()))).await,
             Request::Run(run) => run::attached(run, stream).await,
             Request::Terminal { cols, rows } => run::terminal(cols, rows, stream).await,
+            Request::Screen => screen::serve(access.check(Right::Control).is_ok(), stream).await,
             Request::Connect { host, port } => connect(&host, port, stream).await,
             Request::Start(run) => reply(w, self.jobs.start(id, run)).await,
             Request::Jobs => reply(w, anyhow::Ok(self.jobs.list(id))).await,

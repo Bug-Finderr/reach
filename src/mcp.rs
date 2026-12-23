@@ -19,6 +19,8 @@ use crate::{
     client::{self, forward, summary},
     config::Scope,
     files::whole_characters,
+    local,
+    screen::Cua,
     wire::{Command, Item, JobInfo, Output, Request, Run},
 };
 
@@ -31,12 +33,14 @@ written `machine:path`.";
 
 struct Server {
     scope: Scope,
+    /// One Cua process per machine, kept so that its sessions last between calls.
+    screens: Mutex<HashMap<String, Arc<Mutex<Option<Cua>>>>>,
     /// Local ports, by what was asked for.
     forwards: Mutex<HashMap<String, u16>>,
 }
 
 pub async fn serve(scope: Scope) -> Result<()> {
-    let server = Arc::new(Server { scope, forwards: Mutex::default() });
+    let server = Arc::new(Server { scope, screens: Mutex::default(), forwards: Mutex::default() });
     let mut running: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
@@ -156,6 +160,14 @@ fn tools() -> Value {
             json!({"from": {"type": "string"}, "to": {"type": "string"}})
         ),
         tool(
+            "screen",
+            "See and use another machine's screen with Cua Driver. Call it without `tool` for the list of tools, and with \
+             only `tool` set to `help` and `arguments` {\"tool\": name} for one tool's arguments. Send the same `session` \
+             label in `arguments` every time, and look at a window with `get_window_state` before clicking in it.",
+            &["machine"],
+            json!({"machine": machine, "tool": {"type": "string"}, "arguments": {"type": "object"}})
+        ),
+        tool(
             "forward",
             "Make a port that another machine can reach available on this one, until this session ends.",
             &["machine", "port"],
@@ -255,6 +267,7 @@ impl Server {
                 }
                 if copied.problems.is_empty() { text(shown) } else { failed(shown) }
             }
+            "screen" => self.screen(string("machine")?, a["tool"].as_str(), &a["arguments"]).await?,
             "forward" => {
                 let machine = string("machine")?.to_owned();
                 let port = u16::try_from(number("port", 0))
@@ -343,5 +356,19 @@ impl Server {
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn screen(&self, machine: &str, tool: Option<&str>, arguments: &Value) -> Result<Value> {
+        let slot = self.screens.lock().await.entry(machine.to_owned()).or_default().clone();
+        let mut slot = slot.lock().await;
+        // Taken out while in use: after an error or a cancelled call, the next one starts afresh.
+        let mut cua = match slot.take() {
+            Some(cua) => cua,
+            None => Cua::open(local::open(self.scope, machine, &Request::Screen).await?).await?,
+        };
+        let arguments = if arguments.is_null() { json!({}) } else { arguments.clone() };
+        let result = cua.call(tool, arguments).await?;
+        *slot = Some(cua);
+        Ok(result)
     }
 }
