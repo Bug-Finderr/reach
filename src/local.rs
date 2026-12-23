@@ -33,7 +33,7 @@ fn answer_with(node: &Arc<Node>, stream: Stream) {
     });
 }
 
-const NOT_RUNNING: &str = "reach is not running here: start it with `reach serve`";
+const NOT_RUNNING: &str = "reach is not running here: use `reach install`, or `reach serve` to try it";
 
 const NEEDS_ADMIN: &str = "only an administrator can use the system instance";
 

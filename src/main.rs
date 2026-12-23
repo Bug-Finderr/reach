@@ -3,6 +3,7 @@ mod cable;
 mod client;
 mod config;
 mod files;
+mod install;
 mod local;
 mod mcp;
 mod net;
@@ -91,6 +92,10 @@ enum Action {
     Mcp,
     /// Run in the foreground
     Serve,
+    /// Install or update reach here, and keep it running (needs an administrator)
+    Install,
+    /// Stop reach and take it off this machine (needs an administrator)
+    Uninstall,
     /// Give the Mac's USB port its usual Windows driver back
     #[cfg(windows)]
     #[command(hide = true)]
@@ -197,6 +202,8 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
         }
         Action::Mcp => mcp::serve(scope).await?,
         Action::Serve => serve(scope).await?,
+        Action::Install => install::install()?,
+        Action::Uninstall => install::uninstall()?,
         #[cfg(windows)]
         Action::ReleaseCable => cable::release(&scope.dir()?)?,
     }
@@ -228,7 +235,7 @@ async fn serve(scope: Scope) -> Result<()> {
     }
     #[cfg(windows)]
     if scope == Scope::System && !scope.dir()?.exists() {
-        bail!("first make the folder {}, readable only by administrators: the key goes there", scope.dir()?.display());
+        bail!("use `reach install` first: it makes a folder for the key that only administrators can read");
     }
     #[cfg(windows)]
     if scope == Scope::System && scope.load()?.cable {
