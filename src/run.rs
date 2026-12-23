@@ -1,0 +1,247 @@
+//! Running commands for other machines.
+
+use std::{path::Path, process::Stdio, time::Duration};
+
+use anyhow::{Context, Result, bail};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command as Process},
+    sync::mpsc,
+    time::timeout,
+};
+
+use crate::{
+    config::{expand, home},
+    wire::{Command, Exit, Kind, Run, Stream, Writer, recv, reply, send, send_json},
+};
+
+const CHUNK: usize = 64 << 10;
+/// Frames of input to hold for a command that does not read it. Only by reading on is a caller who leaves noticed.
+const INPUT_QUEUE: usize = 512;
+/// How long to wait for more output after a command ends, while something it started still holds the pipe.
+const DRAIN: Duration = Duration::from_millis(500);
+
+fn process(command: &Command) -> Result<Process> {
+    let (line, shell) = match command {
+        Command::Exec { args } => {
+            let (program, args) = args.split_first().context("no command given")?;
+            let mut process = Process::new(program);
+            process.args(args);
+            return Ok(process);
+        }
+        Command::Shell { line, shell } => (line, shell.clone().unwrap_or_else(default_shell)),
+    };
+    let name = shell.rsplit(['/', '\\']).next().unwrap_or(&shell).trim_end_matches(".exe").to_lowercase();
+    let mut process = Process::new(&shell);
+    match name.as_str() {
+        #[cfg(windows)]
+        "cmd" => {
+            process.raw_arg(format!("/d /s /c \"{line}\""));
+        }
+        "pwsh" | "powershell" => {
+            let script = format!(
+                "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new()\n\
+                 $ProgressPreference = 'SilentlyContinue'\n{line}\n\
+                 if ($?) {{ exit 0 }} elseif ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }}"
+            );
+            process.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
+        }
+        "bash" | "zsh" | "sh" | "fish" | "dash" | "ksh" => {
+            // Plain `bash` on Windows is WSL's, which sees another file system.
+            let git = Path::new(r"C:\Program Files\Git\bin\bash.exe");
+            if cfg!(windows) && shell == "bash" && git.exists() {
+                process = Process::new(git);
+            }
+            process.args(["-lc", line]);
+        }
+        _ => bail!("unknown shell `{shell}`"),
+    }
+    Ok(process)
+}
+
+#[cfg(windows)]
+fn default_shell() -> String {
+    let folders = std::env::var_os("PATH").unwrap_or_default();
+    let installed = std::env::split_paths(&folders).map(|d| d.join("pwsh.exe")).find(|p| p.exists());
+    installed.map_or("powershell".into(), |p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
+fn default_shell() -> String {
+    std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// Where the person's own terminal finds programs. Services on a Mac only get the system's folders.
+#[cfg(unix)]
+static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Can take seconds, or for ever if a start-up file of the shell waits for something, so nothing waits for this.
+#[cfg(unix)]
+pub fn learn_path() {
+    let mut shell = std::process::Command::new(default_shell());
+    let asked = shell.args(["-ilc", "printf '\\n<%s>' \"$PATH\""]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let output = asked.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if let Some(path) = output.rsplit("\n<").next().and_then(|p| p.strip_suffix('>')).filter(|p| p.contains('/')) {
+        let _ = PATH.set(path.into());
+    }
+}
+
+fn spawn(run: &Run) -> Result<(Child, Tree)> {
+    let mut process = process(&run.command)?;
+    let folder = run.cwd.as_deref().map_or_else(home, expand)?;
+    // Checked here, because the system's own error would name the program instead.
+    if !folder.is_dir() {
+        bail!("there is no folder {}", folder.display());
+    }
+    process.current_dir(folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        process.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    }
+    #[cfg(unix)]
+    process.envs(PATH.get().map(|path| ("PATH", path))).process_group(0);
+    let started = process.spawn();
+    let mut child =
+        started.with_context(|| format!("cannot start {}", process.as_std().get_program().to_string_lossy()))?;
+    match Tree::of(&child) {
+        Ok(tree) => Ok((child, tree)),
+        Err(e) => {
+            let _ = child.start_kill();
+            Err(e)
+        }
+    }
+}
+
+/// A process and everything it started, so that stopping it leaves nothing behind.
+struct Tree(#[cfg(windows)] std::os::windows::io::OwnedHandle, i32);
+
+#[cfg(windows)]
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtResumeProcess(process: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+impl Tree {
+    /// Takes a suspended process, so that nothing it starts can be missed.
+    fn of(child: &Child) -> Result<Tree> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+        let (process, id) = child.raw_handle().zip(child.id()).context("the command ended at once")?;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let job = OwnedHandle::from_raw_handle(job);
+            if AssignProcessToJobObject(job.as_raw_handle(), process) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if NtResumeProcess(process) < 0 {
+                bail!("the command could not be started");
+            }
+            Ok(Tree(job, id as i32))
+        }
+    }
+
+    fn kill(&self) {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows_sys::Win32::System::{JobObjects::TerminateJobObject, Threading::CREATE_NO_WINDOW};
+        // What PowerShell from the Microsoft Store starts is not in the job, so it is found by its parent.
+        let mut by_parent = std::process::Command::new("taskkill");
+        let _ = by_parent.args(["/t", "/f", "/pid", &self.1.to_string()]).creation_flags(CREATE_NO_WINDOW).output();
+        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+    }
+}
+
+#[cfg(unix)]
+impl Tree {
+    fn of(child: &Child) -> Result<Tree> {
+        Ok(Tree(child.id().context("the command ended at once")? as i32))
+    }
+
+    fn kill(&self) {
+        unsafe { libc::killpg(self.0, libc::SIGKILL) };
+    }
+}
+
+/// Stops something when the work with it breaks off, however that happens.
+struct Stop<F: FnMut()>(Option<F>);
+
+impl<F: FnMut()> Drop for Stop<F> {
+    fn drop(&mut self) {
+        if let Some(stop) = &mut self.0 {
+            stop();
+        }
+    }
+}
+
+type Chunks = mpsc::Sender<(Kind, Vec<u8>)>;
+
+fn pump(mut from: impl AsyncRead + Unpin + Send + 'static, kind: Kind, to: Chunks) {
+    tokio::spawn(async move {
+        let mut buf = vec![0; CHUNK];
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            if to.send((kind, buf[..n].to_vec())).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+async fn pass_on(w: &mut Writer, (kind, data): (Kind, Vec<u8>)) -> Result<()> {
+    send(w, kind, &data).await?;
+    Ok(w.flush().await?)
+}
+
+async fn follow(child: &mut Child, w: &mut Writer) -> Result<i32> {
+    let (tx, mut rx) = mpsc::channel(16);
+    pump(child.stdout.take().context("no output")?, Kind::Data, tx.clone());
+    pump(child.stderr.take().context("no output")?, Kind::Stderr, tx);
+    let status = loop {
+        tokio::select! {
+            Some(chunk) = rx.recv() => pass_on(w, chunk).await?,
+            status = child.wait() => break status?,
+        }
+    };
+    while let Ok(Some(chunk)) = timeout(DRAIN, rx.recv()).await {
+        pass_on(w, chunk).await?;
+    }
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Ok(128 + signal);
+    }
+    Ok(status.code().unwrap_or(-1))
+}
+
+pub async fn attached(run: Run, Stream { r, w }: &mut Stream) -> Result<()> {
+    let started = spawn(&run).map(|(child, tree)| (child, Stop(Some(move || tree.kill()))));
+    reply(w, started.as_ref().map(drop)).await?;
+    let (mut child, mut stop) = started?;
+    let mut stdin = child.stdin.take();
+    let (queue, mut input) = mpsc::channel(INPUT_QUEUE);
+    let reading = async {
+        while let Ok(Some(frame)) = recv(r).await {
+            let _ = queue.send(frame).await;
+        }
+    };
+    let feeding = async {
+        while let Some((kind, data)) = input.recv().await {
+            if kind == Kind::Eof {
+                stdin = None;
+            } else if let Some(to) = &mut stdin
+                && to.write_all(&data).await.is_err()
+            {
+                stdin = None;
+            }
+        }
+    };
+    let code = tokio::select! {
+        code = follow(&mut child, w) => code?,
+        () = reading => bail!("the caller went away"),
+        () = feeding => bail!("the caller went away"),
+    };
+    stop.0 = None;
+    send_json(w, &Exit { code }).await
+}

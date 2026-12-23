@@ -1,0 +1,253 @@
+//! Who may do what here. Rights are read from disk for every request, so an edit or a removal applies at once.
+//! `port` and `listen` are read only at the start.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    io::{IsTerminal, Write},
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::net::{self, Id};
+
+const MAX_LOG: u64 = 5 << 20;
+
+/// Which instance this is: `User` acts as the person logged in, `System` as root or SYSTEM. Each has its own key,
+/// peers and rights, so user access never leads to admin access.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    User,
+    System,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Right {
+    Run,
+}
+
+impl fmt::Display for Right {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&format!("{self:?}").to_lowercase())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub can: BTreeSet<Right>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peer {
+    pub id: Id,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    pub port: u16,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub name: String,
+    pub port: u16,
+    #[serde(default = "every_address")]
+    pub listen: Ipv4Addr,
+    #[serde(default)]
+    pub groups: BTreeMap<String, Group>,
+    #[serde(default)]
+    pub peers: BTreeMap<String, Peer>,
+}
+
+fn every_address() -> Ipv4Addr {
+    Ipv4Addr::UNSPECIFIED
+}
+
+pub struct Access(Vec<Group>);
+
+impl Access {
+    pub fn rights(&self) -> BTreeSet<Right> {
+        self.0.iter().flat_map(|g| g.can.iter().copied()).collect()
+    }
+
+    pub fn check(&self, right: Right) -> Result<()> {
+        if !self.0.iter().any(|g| g.can.contains(&right)) {
+            bail!("not allowed: this machine has not given you `{right}`");
+        }
+        Ok(())
+    }
+}
+
+pub fn home() -> Result<PathBuf> {
+    std::env::home_dir().filter(|h| !h.as_os_str().is_empty()).context("no home folder")
+}
+
+/// `~` and relative paths start in the home folder.
+pub fn expand(path: &str) -> Result<PathBuf> {
+    let rest = match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => rest.trim_start_matches(['/', '\\']),
+        _ => path,
+    };
+    Ok(home()?.join(rest))
+}
+
+impl Scope {
+    pub fn dir(self) -> Result<PathBuf> {
+        if let Some(dir) = std::env::var_os("REACH_DIR") {
+            return Ok(PathBuf::from(dir).join(if self == Scope::System { "system" } else { "user" }));
+        }
+        Ok(match self {
+            #[cfg(windows)]
+            Scope::System => PathBuf::from(std::env::var_os("ProgramData").context("no ProgramData")?).join("reach"),
+            #[cfg(target_os = "macos")]
+            Scope::System => PathBuf::from("/Library/Application Support/reach"),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Scope::System => PathBuf::from("/etc/reach"),
+            #[cfg(windows)]
+            Scope::User => PathBuf::from(std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA")?).join("reach"),
+            #[cfg(unix)]
+            Scope::User => home()?.join(".config/reach"),
+        })
+    }
+
+    pub fn secret_key(self) -> Result<[u8; 32]> {
+        let file = self.dir()?.join("key");
+        match fs::read(&file) {
+            Ok(bytes) => bytes.try_into().ok().with_context(|| format!("{} is damaged", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let key = net::random()?;
+                write_private(&file, &key)?;
+                Ok(key)
+            }
+            Err(e) => Err(e).with_context(|| format!("cannot open {}", file.display())),
+        }
+    }
+
+    pub fn load(self) -> Result<Config> {
+        let file = self.dir()?.join("config.toml");
+        match fs::read_to_string(&file) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("cannot read {}", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (port, suffix) = if self == Scope::System { (4748, "-admin") } else { (4747, "") };
+                let name = clean_name(&hostname()) + suffix;
+                let (groups, peers) = (BTreeMap::new(), BTreeMap::new());
+                let config = Config { name, port, listen: every_address(), groups, peers };
+                self.save(&config)?;
+                Ok(config)
+            }
+            Err(e) => Err(e).with_context(|| format!("cannot open {}", file.display())),
+        }
+    }
+
+    pub fn save(self, config: &Config) -> Result<()> {
+        write_private(&self.dir()?.join("config.toml"), toml::to_string_pretty(config)?.as_bytes())
+    }
+
+    pub fn full(self) -> &'static str {
+        if self == Scope::System { "admin" } else { "user" }
+    }
+
+    pub fn log(self, text: &str) {
+        let line = format!("{}  {text}\n", jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S"));
+        if std::io::stderr().is_terminal() {
+            eprint!("{line}");
+        }
+        let Ok(file) = self.dir().map(|dir| dir.join("reach.log")) else { return };
+        if file.metadata().is_ok_and(|m| m.len() > MAX_LOG) {
+            let _ = fs::rename(&file, file.with_extension("old.log"));
+        }
+        let opened = fs::OpenOptions::new().append(true).create(true).open(file);
+        let _ = opened.and_then(|mut log| log.write_all(line.as_bytes()));
+    }
+}
+
+impl Config {
+    pub fn group(&self, scope: Scope, name: &str) -> Result<Group> {
+        if let Some(group) = self.groups.get(name) {
+            return Ok(group.clone());
+        }
+        use Right::*;
+        let can = match name {
+            _ if name == scope.full() => [Run].into(),
+            "admin" => bail!("admin access belongs to the system instance: use --system, as an administrator"),
+            _ => bail!("there is no group called `{name}`"),
+        };
+        Ok(Group { can })
+    }
+
+    pub fn check_groups(&self, scope: Scope, names: &[String]) -> Result<()> {
+        names.iter().try_for_each(|name| self.group(scope, name).map(drop))
+    }
+
+    pub fn peer(&self, id: Id) -> Option<(&String, &Peer)> {
+        self.peers.iter().find(|(_, p)| p.id == id)
+    }
+
+    pub fn access(&self, scope: Scope, peer: &Peer) -> Access {
+        Access(peer.groups.iter().filter_map(|g| self.group(scope, g).ok()).collect())
+    }
+
+    pub fn add_peer(&mut self, name: &str, peer: Peer) -> String {
+        self.peers.retain(|_, p| p.id != peer.id);
+        let base = clean_name(name);
+        let numbered = (2..).map(|n| format!("{base}-{n}"));
+        let name = std::iter::once(base.clone()).chain(numbered).find(|n| !self.peers.contains_key(n)).unwrap();
+        self.peers.insert(name.clone(), peer);
+        name
+    }
+}
+
+/// Keeps names easy to type and safe to print.
+fn clean_name(name: &str) -> String {
+    let first = name.split('.').next().unwrap_or_default().to_lowercase();
+    let clean: String = first.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
+    let clean = clean.trim_matches('-');
+    if clean.is_empty() { "machine".into() } else { clean.to_owned() }
+}
+
+/// The name that finds this machine on its own network, with `.local` after it.
+pub fn hostname() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
+        String::from_utf16_lossy(&buf).trim_end_matches('\0').to_owned()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Not `gethostname`, which some networks can set.
+        let asked = std::process::Command::new("scutil").args(["--get", "LocalHostName"]).output();
+        asked.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().into()
+}
+
+/// Replaces a file in one step, readable only by its owner. On Windows the folder's own permissions do that.
+fn write_private(file: &Path, data: &[u8]) -> Result<()> {
+    let dir = file.parent().context("no folder")?;
+    fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let temp = file.with_extension("new");
+    let _ = fs::remove_file(&temp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut out = options.open(&temp).with_context(|| format!("cannot write {}", temp.display()))?;
+    out.write_all(data)?;
+    out.sync_all()?;
+    drop(out);
+    fs::rename(&temp, file).with_context(|| format!("cannot replace {}", file.display()))
+}
