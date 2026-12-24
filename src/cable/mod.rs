@@ -1,4 +1,4 @@
-//! A network link to a Mac on a plain USB-C cable. Windows' own driver cannot start the Mac's USB network port, because
+//! A network link to a Mac on a plain USB cable. Windows' own driver cannot start the Mac's USB network port, because
 //! it lacks an endpoint that driver insists on, so this talks to it through WinUSB and joins it to a Wintun adapter.
 
 mod driver;
