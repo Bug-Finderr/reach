@@ -22,7 +22,8 @@ pub async fn open(scope: Scope, machine: &str, request: &Request) -> Result<Stre
     let mut stream = connect(scope).await?;
     send_json(&mut stream.w, &Local::Open { machine: machine.into() }).await?;
     answer::<()>(&mut stream.r).await?;
-    send_json(&mut stream.w, request).await?;
+    // A machine that refuses may have hung up by now, and its answer, which is read next, says why.
+    let _ = send_json(&mut stream.w, request).await;
     Ok(stream)
 }
 

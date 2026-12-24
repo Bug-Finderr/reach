@@ -29,7 +29,7 @@ pub async fn read(scope: Scope, machine: &str, path: &str, from: u64, max: u64) 
 
 pub async fn write(scope: Scope, machine: &str, path: &str, data: &[u8], append: bool) -> Result<()> {
     let mut stream = open(scope, machine, &Request::Write { path: path.into(), append }).await?;
-    files::send_data(&mut stream.w, data).await?;
+    let _ = files::send_data(&mut stream.w, data).await; // as in `open`
     answer(&mut stream.r).await
 }
 

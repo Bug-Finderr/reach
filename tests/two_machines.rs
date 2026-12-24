@@ -159,6 +159,8 @@ fn commands_end_with_their_caller_and_with_its_rights() {
     wait_until_silent(&beta, "attached");
     wait_until_silent(&beta, "job");
     alpha.refused(&["run", "beta", "echo no"], "does not know you");
+    let write = json!({"machine": "beta", "path": beta.path("no"), "content": "x".repeat(3_000_000)});
+    assert!(agent.call("write", write).contains("does not know you"));
 }
 
 #[test]
