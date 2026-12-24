@@ -6,15 +6,45 @@ Connect a Windows PC and a Mac with a plain USB-C cable, and each can run comman
 
 Without the cable it uses the local network, or a VPN such as Tailscale if both machines were on it when they were paired. The cable is an ordinary network too, so SSH, file sharing and everything else also work over it.
 
-## Set up
+## Why another tool
 
-You need a current [Rust](https://rustup.rs) with its usual C compiler: Visual Studio's build tools, or `xcode-select --install`. On both machines:
+An agent on one machine often needs the other one: to build a Mac app from the PC, or to look at a file or a window there. What already exists covers a part of that:
+
+- **SSH** hands over the whole account, and has no screen and no tools for agents. It also needs a network, and a PC and a Mac don't form one over a plain USB-C cable.
+- **[MacBridge](https://github.com/KSLengYu/MacBridge)** makes that network, from an app you start yourself, and stops there.
+- **[RemoHop](https://github.com/readori/RemoHop)** has rights, files, a screen and agent tools, but needs a network that already works.
+
+reach is both halves in one small program. Plug in the cable and the other machine is there, with only the rights its owner gave. There is no account, no server and no app to open.
+
+Something else may fit better:
+
+- **Machines across the internet, or stricter rules for agents:** RemoHop.
+- **A live screen for people:** [RustDesk](https://rustdesk.com).
+- **Only a network, with Thunderbolt or USB4 on both machines and the cable:** Windows and macOS can often do that by themselves.
+
+## Install
+
+On the PC, in a terminal:
 
 ```
-cargo run --release -- install
+curl.exe -fLO https://github.com/Bug-Finderr/reach/releases/latest/download/reach.exe
+.\reach.exe install
 ```
 
-It asks for an administrator, puts `reach` on the `PATH` and keeps it running from then on. On the machine you want to use:
+On the Mac:
+
+```
+curl -fLo reach https://github.com/Bug-Finderr/reach/releases/latest/download/reach-macos-$(uname -m)
+chmod +x reach && ./reach install
+```
+
+It asks for an administrator, puts `reach` on the `PATH` and keeps it running from then on. The same commands update it, and `reach uninstall` removes it.
+
+The files have no paid signature, so a browser download brings up a warning that these commands avoid. `gh attestation verify reach.exe --repo Bug-Finderr/reach` shows that GitHub built the file from this code. To build it yourself, run `cargo run --release -- install`.
+
+## Pair
+
+On the machine you want to use:
 
 ```
 reach invite
@@ -89,16 +119,11 @@ folders = ["~/work"]
 ## Tested on
 
 - Windows 11 and a MacBook Air (M4) with macOS 15.7, both ways, over a USB 2 cable and over Wi-Fi.
-- Not tested: Windows 10, Intel Macs, macOS 26 and faster cables.
-- Linux passes the automated tests in a container. `install` does not support it, so keep `reach serve` running yourself.
+- Not tried on a real machine: Windows 10, Intel Macs, macOS 26 and faster cables.
+- GitHub also runs the automated tests on Windows, macOS (Apple silicon and Intel) and Linux for every change.
+- On Linux, `install` does not work yet: take `reach-linux-x86_64` from the [releases](https://github.com/Bug-Finderr/reach/releases) and keep `reach serve` running yourself.
 
 `cargo test` pairs real instances on one machine and uses them from each other. It needs Python.
-
-## Something else may fit better
-
-- **Only the network over the cable:** [MacBridge](https://github.com/KSLengYu/MacBridge). If both machines and the cable have Thunderbolt or USB4, the systems can often do it by themselves.
-- **No cable, and stricter rules for agents:** [RemoHop](https://github.com/readori/RemoHop), which also works over the internet.
-- **A live screen for people:** [RustDesk](https://rustdesk.com).
 
 ---
 
