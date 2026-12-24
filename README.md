@@ -2,6 +2,8 @@
 
 Let agents and people work across your machines, without sharing logins.
 
+https://github.com/user-attachments/assets/a65d43d7-2633-4ddc-acd5-cb6e789f3316
+
 Connect a Windows PC and a Mac with a plain USB-C cable, and each can run commands, copy files, use the screen and reach ports on the other, as far as the other allows. Windows' own driver cannot start the network port that an Apple silicon Mac offers on such a cable, so reach brings that link up itself whenever the cable goes in.
 
 Without the cable it uses the local network, or a VPN such as Tailscale if both machines were on it when they were paired. The cable is an ordinary network too, so SSH, file sharing and everything else also work over it.
