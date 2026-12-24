@@ -120,8 +120,8 @@ folders = ["~/work"]
 
 ## Tested on
 
-- Windows 11 and a MacBook Air (M4) with macOS 15.7, both ways, over a USB 2 cable and over Wi-Fi.
-- Not tried on a real machine: Windows 10, Intel Macs, macOS 26 and faster cables.
+- Windows 11 and a MacBook Air (M4) with macOS 15.7, both ways, over a USB 2 cable and over Wi-Fi. The link came back by itself after a replug and after the Mac slept or restarted, and moved to Wi-Fi when the cable stopped working.
+- Not tried on a real machine: a PC that sleeps or restarts, Windows 10, Intel Macs, macOS 26 and faster cables.
 - GitHub also runs the automated tests on Windows, macOS (Apple silicon and Intel) and Linux for every change.
 - On Linux, `install` does not work yet: take `reach-linux-x86_64` from the [releases](https://github.com/Bug-Finderr/reach/releases) and keep `reach serve` running yourself.
 
