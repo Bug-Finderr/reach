@@ -4,25 +4,27 @@ Let agents and people work across your machines, without sharing logins.
 
 https://github.com/user-attachments/assets/af69871a-fc41-4450-b1dd-0e8dc75bbe35
 
-Connect a Windows PC and a Mac with a plain USB cable, from a USB-C or USB-A port on the PC, and each can run commands, copy files, use the screen and reach ports on the other, as far as the other allows. Windows' own driver cannot start the network port that an Apple silicon Mac offers on such a cable, so reach brings that link up itself whenever the cable goes in.
+I built reach so I could ask my coding agent on Windows, “Does this change work on my Mac?” and let it find out. I didn't want to wire several tools together or switch computers to run tests and send screenshots back.
 
-Without the cable it uses the local network, or a VPN such as Tailscale if both machines were on it when they were paired. The cable is an ordinary network too, so SSH, file sharing and everything else also work over it.
+After you [pair the machines](#pair) and [add reach to your agent](#use), that agent can copy your uncommitted changes to the Mac, build the app there and check its window with [Cua Driver](#worth-knowing). It works both ways. Each computer [decides what the other can do](#who-may-do-what).
+
+Connect a Mac with Apple silicon to a USB-A or USB-C port on your Windows PC with a plain USB data cable. reach turns the cable into a network, even without Wi-Fi. SSH and file sharing work over it too. You can also use reach over your local network or a VPN.
 
 ## Why another tool
 
-An agent on one machine often needs the other one: to build a Mac app from the PC, or to look at a file or a window there. What already exists covers a part of that:
+**Why not Tailscale?** If you just need a private network between your devices, [Tailscale](https://tailscale.com/docs/concepts/what-is-tailscale) may be enough. It also offers [Tailscale SSH](https://tailscale.com/docs/features/tailscale-ssh) on supported hosts and [Taildrop](https://tailscale.com/docs/features/taildrop) for sending files between your own devices.
 
-- **SSH** hands over the whole account unless you lock it down by hand, and has no screen and no tools for agents. It also needs a network, and a PC and a Mac don't form one over a plain USB cable.
-- **[MacBridge](https://github.com/KSLengYu/MacBridge)** makes that network, from an app you start yourself, but has no commands, rights or agent tools on top.
-- **[RemoHop](https://github.com/readori/RemoHop)** has rights, files, a screen and agent tools, but needs a network that already works.
+Already using Tailscale? Pair the machines in reach while both are on Tailscale. Your agent gets the same tools for commands, files, screen control and port forwarding over that connection as it does over USB.
 
-reach is both halves in one small program. Plug in the cable and the other machine is there, with only the rights its owner gave. There is no account, no server and no app to open.
+Other tools may fit better depending on what you need.
 
-Something else may fit better:
+- **SSH** may be all you need for a shell and file transfers on an existing network. Controlling the desktop takes another tool.
+- **[MacBridge](https://github.com/KSLengYu/MacBridge)** sets up a USB network between Windows and macOS for use with your existing tools.
+- **[RemoHop](https://github.com/readori/RemoHop)** offers remote desktop access over the internet and agent tools with permissions that can expire.
+- **[RustDesk](https://rustdesk.com)** is a good fit if you want to see and control the desktop yourself.
+- **Thunderbolt or USB4** can give you a direct network without extra software if both machines and the cable support it.
 
-- **Machines across the internet, or stricter rules for agents:** RemoHop.
-- **A live screen for people:** [RustDesk](https://rustdesk.com).
-- **Only a network, with Thunderbolt or USB4 on both machines and the cable:** Windows and macOS can often do that by themselves.
+reach combines the USB connection and the agent tools without requiring an account or a separate server.
 
 ## Install
 
@@ -113,7 +115,7 @@ folders = ["~/work"]
 
 - **Screen:** needs [Cua Driver](https://cua.ai/docs/cua-driver) on the machine whose screen you use. On a Mac it also needs Accessibility and Screen Recording, once.
 - **Mac permissions:** macOS asks on its own screen, once each, whether reach may use the local network, Desktop, Documents and Downloads, and a command that needs one waits for the answer. For everything at once, and for folders such as Mail, add `/Library/PrivilegedHelperTools/reach` under Full Disk Access.
-- **Cable:** reach gives the Mac's USB port Microsoft's own WinUSB driver and sets up a network: the PC is 10.77.0.1 and the Mac 10.77.0.2. To turn that off, set `cable = false` in `%ProgramData%\reach\config.toml` and install again. `reach uninstall` gives the usual driver back.
+- **Cable:** Windows' default driver can't start the USB network port on an Apple silicon Mac. reach uses Microsoft's WinUSB driver to bring up the link whenever you plug in the cable. The PC is 10.77.0.1 and the Mac is 10.77.0.2. To turn that off, set `cable = false` in `%ProgramData%\reach\config.toml` and install again. `reach uninstall` gives the usual driver back.
 - **Mac not found on the cable:** unplug it and plug it back in.
 - **Speed:** most charging cables only carry USB 2, which gives about 40 MB/s. A cable marked 5 Gbps or more lets both ports run as fast as they can.
 - **Network:** each machine listens on TCP port 4747 (4748 for admin) and refuses every caller whose key it does not know. Everything is encrypted with TLS 1.3. `listen` in `config.toml` limits it to one address, once you install again.
