@@ -68,7 +68,7 @@ pub struct Config {
     pub port: u16,
     #[serde(default = "every_address")]
     pub listen: Ipv4Addr,
-    /// Whether the system instance on Windows sets up the network on a USB-C cable to a Mac.
+    /// Whether the system instance on Windows sets up the network on a USB cable to a Mac.
     #[serde(default = "yes")]
     pub cable: bool,
     #[serde(default)]
