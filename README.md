@@ -2,7 +2,7 @@
 
 Let agents and people work across your machines, without sharing logins.
 
-Connect a Windows PC and a Mac with a plain USB-C cable, and each can run commands, copy files, use the screen and reach ports on the other, as far as the other allows. Windows' own driver cannot start the network port that an Apple silicon Mac offers on such a cable, so reach brings that link up itself whenever the cable goes in.
+Connect a Windows PC and a Mac with a plain USB cable, from a USB-C or USB-A port on the PC, and each can run commands, copy files, use the screen and reach ports on the other, as far as the other allows. Windows' own driver cannot start the network port that an Apple silicon Mac offers on such a cable, so reach brings that link up itself whenever the cable goes in.
 
 Without the cable it uses the local network, or a VPN such as Tailscale if both machines were on it when they were paired. The cable is an ordinary network too, so SSH, file sharing and everything else also work over it.
 
@@ -10,7 +10,7 @@ Without the cable it uses the local network, or a VPN such as Tailscale if both 
 
 An agent on one machine often needs the other one: to build a Mac app from the PC, or to look at a file or a window there. What already exists covers a part of that:
 
-- **SSH** hands over the whole account unless you lock it down by hand, and has no screen and no tools for agents. It also needs a network, and a PC and a Mac don't form one over a plain USB-C cable.
+- **SSH** hands over the whole account unless you lock it down by hand, and has no screen and no tools for agents. It also needs a network, and a PC and a Mac don't form one over a plain USB cable.
 - **[MacBridge](https://github.com/KSLengYu/MacBridge)** makes that network, from an app you start yourself, but has no commands, rights or agent tools on top.
 - **[RemoHop](https://github.com/readori/RemoHop)** has rights, files, a screen and agent tools, but needs a network that already works.
 
@@ -120,7 +120,7 @@ folders = ["~/work"]
 
 ## Tested on
 
-- Windows 11 and a MacBook Air (M4) with macOS 15.7, both ways, over a USB 2 cable and over Wi-Fi. The link came back by itself after a replug and after the Mac slept or restarted, and moved to Wi-Fi when the cable stopped working.
+- Windows 11 and a MacBook Air (M4) with macOS 15.7, both ways, over a USB 2 cable and over Wi-Fi. The link came back by itself after a replug and after the Mac slept or restarted, and moved to Wi-Fi when the cable stopped working. Commands and copies also worked both ways on a USB-A to USB-C cable.
 - Not tried on a real machine: a PC that sleeps or restarts, Windows 10, Intel Macs, macOS 26 and faster cables.
 - GitHub also runs the automated tests on Windows, macOS (Apple silicon and Intel) and Linux for every change.
 - On Linux, `install` does not work yet: take `reach-linux-x86_64` from the [releases](https://github.com/Bug-Finderr/reach/releases) and keep `reach serve` running yourself.
