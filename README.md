@@ -10,8 +10,8 @@ Without the cable it uses the local network, or a VPN such as Tailscale if both 
 
 An agent on one machine often needs the other one: to build a Mac app from the PC, or to look at a file or a window there. What already exists covers a part of that:
 
-- **SSH** hands over the whole account, and has no screen and no tools for agents. It also needs a network, and a PC and a Mac don't form one over a plain USB-C cable.
-- **[MacBridge](https://github.com/KSLengYu/MacBridge)** makes that network, from an app you start yourself, and stops there.
+- **SSH** hands over the whole account unless you lock it down by hand, and has no screen and no tools for agents. It also needs a network, and a PC and a Mac don't form one over a plain USB-C cable.
+- **[MacBridge](https://github.com/KSLengYu/MacBridge)** makes that network, from an app you start yourself, but has no commands, rights or agent tools on top.
 - **[RemoHop](https://github.com/readori/RemoHop)** has rights, files, a screen and agent tools, but needs a network that already works.
 
 reach is both halves in one small program. Plug in the cable and the other machine is there, with only the rights its owner gave. There is no account, no server and no app to open.
@@ -38,7 +38,7 @@ curl -fLo reach https://github.com/Bug-Finderr/reach/releases/latest/download/re
 chmod +x reach && ./reach install
 ```
 
-It asks for an administrator, puts `reach` on the `PATH` and keeps it running from then on. The same commands update it, and `reach uninstall` removes it.
+It asks for an administrator, puts `reach` on the `PATH` and keeps it running from then on. Open a new terminal to use it. The same commands update it, and `reach uninstall` removes it.
 
 The files have no paid signature, so a browser download brings up a warning that these commands avoid. `gh attestation verify reach.exe --repo Bug-Finderr/reach` shows that GitHub built the file from this code. To build it yourself, run `cargo run --release -- install`.
 
@@ -52,12 +52,14 @@ reach invite
 
 It prints a `reach join …` command. Run that on the other machine within 10 minutes. Add `--allow user` to it if this machine should be able to use that one too.
 
+Each machine goes by its computer name. `reach status` shows it, and `reach rename <name> mac` gives it a shorter one here.
+
 ## Use
 
 ```
 reach status
 reach run mac 'uname -a'
-reach run mac git status            # several arguments run exactly as given
+reach run mac -f '~/work/app' git status   # in a folder; several arguments run exactly as given
 reach shell mac                     # a terminal
 reach copy project mac:~/work/      # files or folders, only what changed
 reach copy mac:~/Desktop/a.png .
@@ -93,7 +95,7 @@ reach remove laptop                 # forget it
 
 `allow` and `remove` also stop what that machine is running here.
 
-Admin is a second instance with its own key and its own pairing, so user access never turns into admin access by itself. Pair it with `sudo reach --system invite` (on Windows, from an administrator's terminal).
+Admin is a second instance with its own key and its own pairing, so user access never turns into admin access by itself. Pair it with `sudo reach --system invite`, or on Windows with `reach --system invite` in an administrator's terminal.
 
 Your own groups go in `config.toml`, in `%LOCALAPPDATA%\reach` or `~/.config/reach`, and apply from the next request. Rights are `run`, `read`, `write`, `screen`, `control` and `forward`, and `folders` limits reading and writing. A group that can `run` commands can reach every file the person can, whatever `folders` says.
 
@@ -103,17 +105,17 @@ can = ["read", "write"]
 folders = ["~/work"]
 ```
 
-`reach.log` in the same folder lists everything other machines asked for.
+`reach.log` in the same folder has a line for each request from another machine.
 
 ## Worth knowing
 
 - **Screen:** needs [Cua Driver](https://cua.ai/docs/cua-driver) on the machine whose screen you use. On a Mac it also needs Accessibility and Screen Recording, once.
-- **Mac permissions:** macOS asks once whether reach may use the local network. For folders such as Mail, add `/Library/PrivilegedHelperTools/reach` under Full Disk Access.
-- **Cable:** reach gives the Mac's USB port Microsoft's own WinUSB driver and sets up a network: the PC is 10.77.0.1 and the Mac 10.77.0.2. To leave the port alone, set `cable = false` in `%ProgramData%\reach\config.toml` and install again. `reach uninstall` gives the usual driver back.
+- **Mac permissions:** macOS asks on its own screen, once each, whether reach may use the local network, Desktop, Documents and Downloads, and a command that needs one waits for the answer. For everything at once, and for folders such as Mail, add `/Library/PrivilegedHelperTools/reach` under Full Disk Access.
+- **Cable:** reach gives the Mac's USB port Microsoft's own WinUSB driver and sets up a network: the PC is 10.77.0.1 and the Mac 10.77.0.2. To turn that off, set `cable = false` in `%ProgramData%\reach\config.toml` and install again. `reach uninstall` gives the usual driver back.
 - **Mac not found on the cable:** unplug it and plug it back in.
 - **Speed:** most charging cables only carry USB 2, which gives about 40 MB/s. A cable marked 5 Gbps or more lets both ports run as fast as they can.
 - **Network:** each machine listens on TCP port 4747 (4748 for admin) and refuses every caller whose key it does not know. Everything is encrypted with TLS 1.3. `listen` in `config.toml` limits it to one address, once you install again.
-- **Moved to another network:** machines find each other by name (`<computer name>.local`) and by the addresses they had when they were paired. If that fails, pair them again.
+- **Moved to another network:** machines find each other by name (`<computer name>.local`) and by the addresses they had when they were paired. If that fails, pair them again with the same `--as` and `--allow`.
 - **Git Bash** rewrites arguments that start with `/`. Set `MSYS_NO_PATHCONV=1` there.
 
 ## Tested on
