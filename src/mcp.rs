@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     client::{self, forward, summary},
     config::Scope,
-    files::whole_characters,
+    files::{MAX_TEXT, whole_characters},
     local,
     screen::Cua,
     wire::{Command, Item, JobInfo, Output, Request, Run},
@@ -93,6 +93,7 @@ fn say(id: &Value, result: Result<Value>) {
 fn tools() -> Value {
     let tool = |name: &str, description: &str, required: &[&str], properties: Value| {
         json!({"name": name, "description": description,
+            "annotations": {"readOnlyHint": matches!(name, "machines" | "read")},
             "inputSchema": {"type": "object", "properties": properties, "required": required}})
     };
     let machine = json!({"type": "string", "description": "Name from `machines`"});
@@ -136,7 +137,7 @@ fn tools() -> Value {
                 "machine": machine,
                 "path": {"type": "string"},
                 "from": {"type": "integer", "description": "Start at this byte"},
-                "max": {"type": "integer", "description": "Bytes to read (default 100000)"}
+                "max": {"type": "integer", "description": "Bytes to read (default 48000)"}
             })
         ),
         tool(
@@ -240,7 +241,7 @@ impl Server {
                     }
                 }
             }
-            "read" => self.read(string("machine")?, string("path")?, number("from", 0), number("max", 100_000)).await?,
+            "read" => self.read(string("machine")?, string("path")?, number("from", 0), number("max", 48_000)).await?,
             "write" => {
                 let content = string("content")?.as_bytes();
                 client::write(scope, string("machine")?, string("path")?, content, a["append"] == true).await?;
@@ -331,18 +332,23 @@ impl Server {
             let data = data_encoding::BASE64.encode(&data);
             return Ok(json!({"content": [{"type": "image", "mimeType": format!("image/{kind}"), "data": data}]}));
         }
+        let max = max.min(MAX_TEXT as u64);
         match client::read(self.scope, machine, path, from, max).await {
             Ok((data, _)) if data.contains(&0) => {
                 bail!("this is not plain text: `copy` it, or `run` something there that reads it")
             }
             Ok((mut data, size)) => {
-                if from + (data.len() as u64) < size {
+                let got = data.len() as u64;
+                // Not by size alone: Linux says 0 for files in /proc, and 4096 for those in /sys.
+                let more = got == max && from + got != size;
+                if more {
                     data.truncate(whole_characters(&data));
                 }
                 let next = from + data.len() as u64;
                 let mut shown = String::from_utf8_lossy(&data).into_owned();
-                if next < size {
-                    write!(shown, "\n[the file has {size} bytes: continue from {next}]")?;
+                if more {
+                    let total = if size == 0 { "more".into() } else { format!("{size} bytes") };
+                    write!(shown, "\n[the file has {total}: continue from {next}]")?;
                 }
                 Ok(text(shown))
             }

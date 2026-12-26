@@ -21,7 +21,7 @@ use tokio::{
 use crate::config::is_private;
 use crate::wire::{Copied, HEAD, Item, Kind, Reader, Writer, answer, head, read_head, recv, reply, send, send_json};
 
-const MAX_TEXT: usize = 32 << 20;
+pub const MAX_TEXT: usize = 32 << 20;
 const CHUNK: usize = 1 << 20;
 const BLOCK: usize = 4 << 20;
 /// A block can go a little over, by the end of its last file.
