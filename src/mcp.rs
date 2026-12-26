@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     client::{self, forward, summary},
     config::Scope,
-    files::whole_characters,
+    files::{MAX_TEXT, whole_characters},
     local,
     screen::Cua,
     wire::{Command, Item, JobInfo, Output, Request, Run},
@@ -332,14 +332,15 @@ impl Server {
             let data = data_encoding::BASE64.encode(&data);
             return Ok(json!({"content": [{"type": "image", "mimeType": format!("image/{kind}"), "data": data}]}));
         }
+        let max = max.min(MAX_TEXT as u64);
         match client::read(self.scope, machine, path, from, max).await {
             Ok((data, _)) if data.contains(&0) => {
                 bail!("this is not plain text: `copy` it, or `run` something there that reads it")
             }
             Ok((mut data, size)) => {
                 let got = data.len() as u64;
-                // Linux says that files in /proc have 0 bytes.
-                let more = from + got < size || size == 0 && got == max;
+                // Not by size alone: Linux says 0 for files in /proc, and 4096 for those in /sys.
+                let more = got == max && from + got != size;
                 if more {
                     data.truncate(whole_characters(&data));
                 }
