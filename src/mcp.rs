@@ -337,13 +337,17 @@ impl Server {
                 bail!("this is not plain text: `copy` it, or `run` something there that reads it")
             }
             Ok((mut data, size)) => {
-                if from + (data.len() as u64) < size {
+                let got = data.len() as u64;
+                // Linux says that files in /proc have 0 bytes.
+                let more = from + got < size || size == 0 && got == max;
+                if more {
                     data.truncate(whole_characters(&data));
                 }
                 let next = from + data.len() as u64;
                 let mut shown = String::from_utf8_lossy(&data).into_owned();
-                if next < size {
-                    write!(shown, "\n[the file has {size} bytes: continue from {next}]")?;
+                if more {
+                    let total = if size == 0 { "more".into() } else { format!("{size} bytes") };
+                    write!(shown, "\n[the file has {total}: continue from {next}]")?;
                 }
                 Ok(text(shown))
             }
