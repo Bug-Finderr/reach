@@ -93,6 +93,7 @@ fn say(id: &Value, result: Result<Value>) {
 fn tools() -> Value {
     let tool = |name: &str, description: &str, required: &[&str], properties: Value| {
         json!({"name": name, "description": description,
+            "annotations": {"readOnlyHint": matches!(name, "machines" | "read")},
             "inputSchema": {"type": "object", "properties": properties, "required": required}})
     };
     let machine = json!({"type": "string", "description": "Name from `machines`"});
@@ -136,7 +137,7 @@ fn tools() -> Value {
                 "machine": machine,
                 "path": {"type": "string"},
                 "from": {"type": "integer", "description": "Start at this byte"},
-                "max": {"type": "integer", "description": "Bytes to read (default 100000)"}
+                "max": {"type": "integer", "description": "Bytes to read (default 48000)"}
             })
         ),
         tool(
@@ -240,7 +241,7 @@ impl Server {
                     }
                 }
             }
-            "read" => self.read(string("machine")?, string("path")?, number("from", 0), number("max", 100_000)).await?,
+            "read" => self.read(string("machine")?, string("path")?, number("from", 0), number("max", 48_000)).await?,
             "write" => {
                 let content = string("content")?.as_bytes();
                 client::write(scope, string("machine")?, string("path")?, content, a["append"] == true).await?;
