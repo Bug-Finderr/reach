@@ -101,7 +101,8 @@ impl Drop for Machine {
 
 fn reach(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_reach"));
-    command.env("REACH_DIR", dir).args(args).stdin(Stdio::null());
+    // A test must not reach the real home folder.
+    command.env("REACH_DIR", dir).env("HOME", dir).env("USERPROFILE", dir).args(args).stdin(Stdio::null());
     command
 }
 
