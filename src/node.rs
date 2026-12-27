@@ -33,9 +33,7 @@ use crate::{
 };
 
 const INVITE_LIFE: Duration = Duration::from_secs(600);
-/// How long to look for a machine that went away before its answer.
-const SEARCH: Duration = Duration::from_secs(60);
-/// How long work that goes on waits for the other machine to come back, on both sides.
+/// How long work waits for the other machine to come back, on both sides.
 const PATIENCE: Duration = Duration::from_secs(600);
 const SECOND: Duration = Duration::from_secs(1);
 /// In the folder with the config: where each machine was last.
@@ -177,12 +175,7 @@ impl Node {
     }
 
     /// `copy` is what this copies, if it does.
-    async fn open(
-        self: &Arc<Self>,
-        name: &str,
-        copy: Option<String>,
-        patience: Duration,
-    ) -> Result<(Stream, Id, SocketAddr)> {
+    async fn open(self: &Arc<Self>, name: &str, copy: Option<String>) -> Result<(Stream, Id, SocketAddr)> {
         let config = self.scope.load()?;
         let Some(peer) = config.peers.get(name) else {
             let known: Vec<_> = config.peers.keys().map(String::as_str).collect();
@@ -197,7 +190,6 @@ impl Node {
             peer: peer.clone(),
             stream: u64::from_le_bytes(net::random()?),
             copy,
-            patience,
             at,
             on_cable: is_cable(at),
             first: None,
@@ -380,10 +372,9 @@ impl Node {
     pub async fn local(self: &Arc<Self>, mut stream: Stream) -> Result<()> {
         let w = &mut stream.w;
         match recv_json(&mut stream.r).await? {
-            Local::Open { machine, copy, patient } => {
+            Local::Open { machine, copy } => {
                 let mut changes = self.changed.subscribe();
-                let patience = if patient { PATIENCE } else { SEARCH };
-                let opened = self.open(&machine, copy, patience).await;
+                let opened = self.open(&machine, copy).await;
                 reply(w, opened.as_ref().map(drop)).await?;
                 let (mut far, id, _) = opened?;
                 let there = async {
@@ -455,7 +446,7 @@ impl Node {
     }
 
     async fn find(self: &Arc<Self>, name: &str) -> Result<Found> {
-        let (mut stream, _, at) = self.open(name, None, SEARCH).await?;
+        let (mut stream, _, at) = self.open(name, None).await?;
         let began = Instant::now();
         let asked = async {
             send_json(&mut stream.w, &Request::Info).await?;
@@ -473,8 +464,6 @@ struct Calling {
     peer: Peer,
     stream: u64,
     copy: Option<String>,
-    /// How long to look for the next connection.
-    patience: Duration,
     /// Where the connection goes, and whether that is the cable.
     at: SocketAddr,
     on_cable: bool,
@@ -516,7 +505,7 @@ impl line::Source for Calling {
         if self.first.is_some() {
             return self.first.take();
         }
-        let (lost, mut tries) = (Instant::now(), 0);
+        let lost = Instant::now();
         loop {
             let asks = self.copy.is_some() && self.on_cable && self.network != Some(true);
             // Telling the other side would send what is left of the copy over a network nobody agreed to.
@@ -547,9 +536,7 @@ impl line::Source for Calling {
                     Err(_) => {}
                 }
             }
-            tries += 1;
-            // Also counted, since the time that this machine sleeps can count as time gone by.
-            if tries >= 10 && lost.elapsed() > self.patience {
+            if lost.elapsed() > PATIENCE {
                 return None;
             }
             sleep(SECOND).await;

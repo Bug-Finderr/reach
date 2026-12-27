@@ -137,12 +137,13 @@ Only `ask` holds back a machine that may `run` commands. In the other modes such
 - **Mac not found on the cable:** unplug it and plug it back in.
 - **Speed:** most charging cables only carry USB 2, which gives about 40 MB/s. A cable marked 5 Gbps or more lets both ports run as fast as they can.
 - **Network:** each machine listens on TCP port 4747 (4748 for admin) and refuses every caller whose key it does not know. Everything is encrypted with TLS 1.3. `listen` in `config.toml` limits it to one address, once you install again.
+- **Without the cable:** both machines have to be on the same network, or in the same VPN such as Tailscale (not tried). The cable needs no network.
 - **Moved to another network:** machines find each other by name (`<computer name>.local`) and by the addresses they had when they last connected. If that fails, connect them with the cable once, or pair them again with the same `--as` and `--allow`.
 - **Git Bash** rewrites arguments that start with `/`. Set `MSYS_NO_PATHCONV=1` there.
 
 ## Tested on
 
-- Windows 11 and a MacBook Air (M4) with macOS 15.7 and 27.3, both ways, over a USB 2 cable and over Wi-Fi. The link came back by itself after a replug and after the Mac slept or restarted, and moved to Wi-Fi when the cable stopped working. Commands and copies also worked both ways on a USB-A to USB-C cable. That a copy goes on over the network was tried by cutting a stand-in for the cable, not yet by pulling the real one.
+- Windows 11 and a MacBook Air (M4) with macOS 15.7 and 27.3, both ways, over a USB 2 cable and over Wi-Fi. The link came back by itself after a replug and after the Mac slept or restarted, and moved to Wi-Fi when the cable stopped working. Commands and copies also worked both ways on a USB-A to USB-C cable. That a copy and a command go on over Wi-Fi, and then over the cable again, was tried by switching the cable's network port off for a while, not yet by pulling the plug.
 - Not tried on a real machine: a PC that sleeps or restarts, Windows 10, Intel Macs and faster cables.
 - GitHub also runs the automated tests on Windows, macOS (Apple silicon and Intel) and Linux for every change.
 - On Linux, `install` and the questions do not work yet, so `ask` mode refuses everything it would ask about: take `reach-linux-x86_64` from the [releases](https://github.com/Bug-Finderr/reach/releases) and keep `reach serve` running yourself.

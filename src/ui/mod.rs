@@ -40,8 +40,8 @@ pub fn glow() -> anyhow::Result<()> {
 /// The glow for one screen: blue, green, red and opacity, with the colours already multiplied by the opacity.
 #[cfg(any(windows, target_os = "macos"))]
 fn pixels(width: usize, height: usize, depth: f32) -> Vec<u8> {
-    const FROM: [f32; 3] = [255.0, 140.0, 40.0];
-    const TO: [f32; 3] = [255.0, 80.0, 170.0];
+    const FROM: [f32; 3] = [30.0, 175.0, 255.0];
+    const TO: [f32; 3] = [20.0, 85.0, 255.0];
     let fade = |at: usize, size: usize| {
         let distance = at.min(size - 1 - at) as f32 + 0.5;
         (1.0 - distance / depth).max(0.0).powi(2)

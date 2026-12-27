@@ -25,9 +25,7 @@ pub async fn open(scope: Scope, machine: &str, request: &Request) -> Result<Stre
         Request::Get { path } => path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().map(Into::into),
         _ => None,
     };
-    let patient = copy.is_some()
-        || matches!(request, Request::Run(_) | Request::Terminal { .. } | Request::Connect { .. } | Request::Screen);
-    send_json(&mut stream.w, &Local::Open { machine: machine.into(), copy, patient }).await?;
+    send_json(&mut stream.w, &Local::Open { machine: machine.into(), copy }).await?;
     answer::<()>(&mut stream.r).await?;
     // A machine that refuses may have hung up by now, and its answer, which is read next, says why.
     let _ = send_json(&mut stream.w, request).await;

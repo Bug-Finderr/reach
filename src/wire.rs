@@ -284,10 +284,6 @@ pub enum Local {
         machine: String,
         /// What this copies, if it is a copy: the person may not want it on a slower network.
         copy: Option<String>,
-        /// Whether to look for the machine for long when it goes away. Someone waits for a short answer.
-        /// An agent that was started before an update does not say it.
-        #[serde(default)]
-        patient: bool,
     },
     Status,
     /// Changes it, if one is given.
