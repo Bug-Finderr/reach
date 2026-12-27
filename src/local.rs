@@ -22,7 +22,9 @@ pub async fn open(scope: Scope, machine: &str, request: &Request) -> Result<Stre
     let mut stream = connect(scope).await?;
     let copy = match request {
         Request::Put { name, .. } => Some(name.clone()),
-        Request::Get { path } => path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().map(Into::into),
+        Request::Get { path } | Request::Sync { path, .. } => {
+            path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().map(Into::into)
+        }
         _ => None,
     };
     send_json(&mut stream.w, &Local::Open { machine: machine.into(), copy }).await?;

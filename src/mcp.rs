@@ -13,15 +13,16 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::Mutex,
+    task::JoinHandle,
 };
 
 use crate::{
-    client::{self, forward, summary},
+    client::{self, Mirror, forward, offer, summary},
     config::Scope,
     files::{MAX_TEXT, whole_characters},
     local,
     screen::Cua,
-    wire::{Command, Item, JobInfo, Output, Request, Run},
+    wire::{Command, Copied, Item, JobInfo, Output, Request, Run},
 };
 
 const MAX_OUTPUT: usize = 30_000;
@@ -31,16 +32,22 @@ const INTRO: &str = "Work on the user's other machines. Start with `machines` to
 do. Commands run in that machine's own shell (`run` says which). Paths may start with `~`; elsewhere a remote path is \
 written `machine:path`.";
 
+/// The port, and for one that leads here the task that can end.
+type Forward = (u16, Option<JoinHandle<anyhow::Error>>);
+
 struct Server {
     scope: Scope,
     /// One Cua process per machine, kept so that its sessions last between calls.
     screens: Mutex<HashMap<String, Arc<Mutex<Option<Cua>>>>>,
-    /// Local ports, by what was asked for.
-    forwards: Mutex<HashMap<String, u16>>,
+    /// Ports, by what was asked for.
+    forwards: Mutex<HashMap<String, Forward>>,
+    /// By both folders.
+    mirrors: Mutex<HashMap<String, Arc<Mutex<Option<Mirror>>>>>,
 }
 
 pub async fn serve(scope: Scope) -> Result<()> {
-    let server = Arc::new(Server { scope, screens: Mutex::default(), forwards: Mutex::default() });
+    let server = Server { scope, screens: Mutex::default(), forwards: Mutex::default(), mirrors: Mutex::default() };
+    let server = Arc::new(server);
     let mut running: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
@@ -93,7 +100,7 @@ fn say(id: &Value, result: Result<Value>) {
 fn tools() -> Value {
     let tool = |name: &str, description: &str, required: &[&str], properties: Value| {
         json!({"name": name, "description": description,
-            "annotations": {"readOnlyHint": matches!(name, "machines" | "read")},
+            "annotations": {"readOnlyHint": matches!(name, "machines" | "read" | "search")},
             "inputSchema": {"type": "object", "properties": properties, "required": required}})
     };
     let machine = json!({"type": "string", "description": "Name from `machines`"});
@@ -141,6 +148,18 @@ fn tools() -> Value {
             })
         ),
         tool(
+            "search",
+            "Find files on another machine by a regular expression in them, by their name, or by both. Leaves out hidden \
+             files and what git ignores.",
+            &["machine", "path"],
+            json!({
+                "machine": machine,
+                "path": {"type": "string", "description": "Folder to look in"},
+                "text": {"type": "string", "description": "Regular expression to look for in files"},
+                "name": {"type": "string", "description": "Only files with a name like this, such as *.rs"}
+            })
+        ),
+        tool(
             "write",
             "Create or replace a text file on another machine, or add to its end.",
             &["machine", "path", "content"],
@@ -161,6 +180,16 @@ fn tools() -> Value {
             json!({"from": {"type": "string"}, "to": {"type": "string"}})
         ),
         tool(
+            "sync",
+            "Make a folder on another machine like one here, without what git ignores: call it after changes here and \
+             before you use them there. It also removes there what it brought and is gone here.",
+            &["from", "to"],
+            json!({
+                "from": {"type": "string", "description": "Folder on this machine"},
+                "to": {"type": "string", "description": "The folder there, as `machine:path`"}
+            })
+        ),
+        tool(
             "screen",
             "See and use another machine's screen with Cua Driver. Call it without `tool` for the list of tools, and with \
              only `tool` set to `help` and `arguments` {\"tool\": name} for one tool's arguments. Send the same `session` \
@@ -170,13 +199,15 @@ fn tools() -> Value {
         ),
         tool(
             "forward",
-            "Make a port that another machine can reach available on this one, until this session ends.",
+            "Make a port that another machine can reach available on this one, until this session ends. With `reverse`, \
+             make one from here available there.",
             &["machine", "port"],
             json!({
                 "machine": machine,
                 "port": {"type": "integer"},
-                "host": {"type": "string", "description": "As seen from that machine (default 127.0.0.1)"},
-                "local_port": {"type": "integer", "description": "Default: the same number, or a free one"}
+                "reverse": {"type": "boolean"},
+                "host": {"type": "string", "description": "As seen from the machine that has the port (default 127.0.0.1)"},
+                "local_port": {"type": "integer", "description": "The port that opens. Default: the same number, or a free one"}
             })
         ),
     ])
@@ -190,6 +221,17 @@ fn failed(why: String) -> Value {
     let mut result = text(why);
     result["isError"] = true.into();
     result
+}
+
+fn copied(copied: &Copied) -> Value {
+    let mut shown = format!("Copied {}.", summary(copied));
+    for problem in copied.problems.iter().take(20) {
+        let _ = write!(shown, "\nProblem: {problem}");
+    }
+    if copied.problems.len() > 20 {
+        let _ = write!(shown, "\n... and {} more problems", copied.problems.len() - 20);
+    }
+    if copied.problems.is_empty() { text(shown) } else { failed(shown) }
 }
 
 fn shorten(text: &str) -> String {
@@ -257,16 +299,25 @@ impl Server {
                 let replaced: usize = client::ask(scope, string("machine")?, &edit).await?;
                 text(format!("Replaced {replaced}."))
             }
-            "copy" => {
-                let copied = client::copy(scope, string("from")?, string("to")?).await?;
-                let mut shown = format!("Copied {}.", summary(&copied));
-                for problem in copied.problems.iter().take(20) {
-                    write!(shown, "\nProblem: {problem}")?;
-                }
-                if copied.problems.len() > 20 {
-                    write!(shown, "\n... and {} more problems", copied.problems.len() - 20)?;
-                }
-                if copied.problems.is_empty() { text(shown) } else { failed(shown) }
+            "search" => {
+                let optional = |key: &str| a[key].as_str().map(String::from);
+                let search =
+                    Request::Search { path: string("path")?.into(), text: optional("text"), name: optional("name") };
+                text(shorten(&client::ask::<String>(scope, string("machine")?, &search).await?))
+            }
+            "copy" => copied(&client::copy(scope, string("from")?, string("to")?).await?),
+            "sync" => {
+                let (from, to) = (string("from")?, string("to")?);
+                let slot = self.mirrors.lock().await.entry(format!("{from}\n{to}")).or_default().clone();
+                let mut slot = slot.lock().await;
+                // As in `screen`.
+                let mut mirror = match slot.take() {
+                    Some(mirror) => mirror,
+                    None => Mirror::open(scope, from, to).await?,
+                };
+                let updated = mirror.update().await?;
+                *slot = Some(mirror);
+                copied(&updated)
             }
             "screen" => self.screen(string("machine")?, a["tool"].as_str(), &a["arguments"]).await?,
             "forward" => {
@@ -277,17 +328,29 @@ impl Server {
                     .context("`port` has to be from 1 to 65535")?;
                 let host = a["host"].as_str().unwrap_or("127.0.0.1").to_owned();
                 let local = a["local_port"].as_u64().map(u16::try_from).transpose()?;
-                let wanted = format!("{machine} {host}:{port} {local:?}");
+                let reverse = a["reverse"] == true;
+                let wanted = format!("{machine} {host}:{port} {local:?} {reverse}");
                 let mut forwards = self.forwards.lock().await;
-                let at = match forwards.get(&wanted) {
-                    Some(at) => *at,
+                let open =
+                    forwards.get(&wanted).filter(|(_, task)| !task.as_ref().is_some_and(JoinHandle::is_finished));
+                let at = match open {
+                    Some((at, _)) => *at,
                     None => {
-                        let at = forward(scope, machine.clone(), host.clone(), port, local).await?;
-                        forwards.insert(wanted, at);
+                        let (machine, host) = (machine.clone(), host.clone());
+                        let (at, task) = if reverse {
+                            let (at, task) = offer(scope, machine, host, port, local).await?;
+                            (at, Some(task))
+                        } else {
+                            (forward(scope, machine, host, port, local).await?, None)
+                        };
+                        forwards.insert(wanted, (at, task));
                         at
                     }
                 };
-                text(format!("127.0.0.1:{at} on this machine now reaches {host}:{port} from {machine}."))
+                text(match reverse {
+                    true => format!("127.0.0.1:{at} on {machine} now reaches {host}:{port} from this machine."),
+                    false => format!("127.0.0.1:{at} on this machine now reaches {host}:{port} from {machine}."),
+                })
             }
             _ => bail!("there is no tool called `{tool}`"),
         })

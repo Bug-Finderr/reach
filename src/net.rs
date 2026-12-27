@@ -22,7 +22,7 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
-    net::{TcpStream, lookup_host},
+    net::{TcpListener, TcpStream, lookup_host},
     task::JoinSet,
     time::timeout,
 };
@@ -89,6 +89,17 @@ pub fn own_hosts(listen: Ipv4Addr) -> Result<Vec<String>> {
     let all = if_addrs::get_if_addrs()?.into_iter().filter(|i| !i.is_loopback());
     let all = all.map(|i| i.ip()).filter(IpAddr::is_ipv4);
     Ok(all.map(|ip| ip.to_string()).chain([NAME.clone()]).collect())
+}
+
+/// Listens for programs on this machine only. Without `exact`, a free port will do if this one is taken.
+pub async fn listen_here(port: u16, exact: bool) -> Result<TcpListener> {
+    // The system may let this take 127.0.0.1 away from a server that listens on every address.
+    let taken = timeout(Duration::from_millis(200), TcpStream::connect(("127.0.0.1", port))).await;
+    Ok(match TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(listener) if !matches!(taken, Ok(Ok(_))) => listener,
+        _ if exact => bail!("port {port} is taken"),
+        _ => TcpListener::bind(("127.0.0.1", 0)).await?,
+    })
 }
 
 /// The other end of a cable.

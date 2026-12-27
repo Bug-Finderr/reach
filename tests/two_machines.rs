@@ -375,13 +375,17 @@ fn copies_folders_and_only_what_changed() {
         fs::write(alpha.path(&format!("tree/deep/{n}")), "x".repeat(n)).unwrap();
     }
 
+    // Its program goes on writing it.
+    let mut log = fs::File::create(alpha.path("tree/log")).unwrap();
+
     // Like `cp`: into a folder that exists or is written like one, else under the new name.
     let copy = || alpha.ok(&["copy", &alpha.path("tree"), &beta.remote("shared")]);
     let first = copy();
-    assert!(first.starts_with("100 files"), "{first}");
+    assert!(first.starts_with("101 files"), "{first}");
     fs::write(alpha.path("tree/small ümläut.txt"), "changed").unwrap();
+    log.write_all(b"line").unwrap();
     let second = copy();
-    assert!(second.starts_with("1 files") && second.contains("99 already"), "{second}");
+    assert!(second.starts_with("2 files") && second.contains("99 already"), "{second}");
     alpha.ok(&["copy", &beta.remote("shared/tree"), &alpha.path("back")]);
     assert!(content(&alpha.path("back")) == content(&alpha.path("tree")));
     alpha.ok(&["copy", &alpha.path("tree/noise"), &format!("{}/", beta.remote("made"))]);
@@ -405,6 +409,115 @@ fn copies_folders_and_only_what_changed() {
         assert_eq!(fs::metadata(beta.path("shared/tree/noise")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(fs::read_link(beta.path("shared/tree/link")).unwrap(), Path::new("deep/0"));
     }
+}
+
+#[test]
+fn keeps_a_folder_like_the_one_here() {
+    let (alpha, beta) = pair();
+    let put = |file: &str, text: &str| {
+        fs::create_dir_all(Path::new(&alpha.path(file)).parent().unwrap()).unwrap();
+        fs::write(alpha.path(file), text).unwrap();
+    };
+    for (file, text) in [("app/.gitignore", "built\n"), ("app/built/x", "x"), ("app/.git/HEAD", "x")] {
+        put(file, text);
+    }
+    // Neither counts for git.
+    put(".gitignore", "*");
+    put("app/.ignore", "a");
+    for (file, text) in [("app/a", "1"), ("app/Name", "1"), ("app/deep/er/b", "1"), ("app/was", "a file")] {
+        put(file, text);
+    }
+    fs::create_dir_all(beta.path("app/deep")).unwrap();
+    fs::write(beta.path("app/deep/theirs"), "kept").unwrap();
+
+    let mut agent = Mcp::start(&alpha);
+    let folders = json!({"from": alpha.path("app"), "to": beta.remote("app")});
+    assert!(agent.call("sync", folders.clone()).starts_with("Copied 6 files"));
+    let expected = |files: &[(&str, &str)]| {
+        let there = content(&beta.path("app"));
+        let there: Vec<_> = there.into_iter().filter_map(|(path, text)| Some((path, text?))).collect();
+        let mut files: Vec<_> = files.iter().map(|(file, text)| (file.into(), text.as_bytes().to_vec())).collect();
+        files.sort();
+        assert_eq!(there, files);
+    };
+    let (ignore, other_ignore) = ((".gitignore", "built\n"), (".ignore", "a"));
+    let theirs = ("deep/theirs", "kept");
+    expected(&[ignore, other_ignore, ("Name", "1"), ("a", "1"), ("deep/er/b", "1"), theirs, ("was", "a file")]);
+
+    put("app/a", "changed");
+    fs::rename(alpha.path("app/Name"), alpha.path("app/name")).unwrap();
+    fs::remove_dir_all(alpha.path("app/deep")).unwrap();
+    fs::remove_file(alpha.path("app/was")).unwrap();
+    put("app/was/now", "a folder");
+    // Another agent, which was not here for the first time.
+    let mut other = Mcp::start(&alpha);
+    assert_eq!(other.call("sync", folders.clone()), "Copied 3 files, 0.0 MB, 2 already up to date, 3 removed.");
+    expected(&[ignore, other_ignore, ("a", "changed"), theirs, ("name", "1"), ("was/now", "a folder")]);
+    fs::remove_dir_all(alpha.path("app/was")).unwrap();
+    // With another spelling of the same folder.
+    let same = json!({"from": alpha.path("app") + "/", "to": beta.remote("app")});
+    assert_eq!(agent.call("sync", same), "Copied 0 files, 0.0 MB, 4 already up to date, 1 removed.");
+    expected(&[ignore, other_ignore, ("a", "changed"), theirs, ("name", "1")]);
+    // What git ignores from now on is still here, so it stays there.
+    put("app/.gitignore", "built\nname\n");
+    assert_eq!(agent.call("sync", folders.clone()), "Copied 1 files, 0.0 MB, 2 already up to date.");
+    fs::remove_file(alpha.path("app/name")).unwrap();
+    assert_eq!(agent.call("sync", folders), "Copied 0 files, 0.0 MB, 3 already up to date, 1 removed.");
+    alpha.refused(&["sync", &alpha.path("app"), &format!("{}/", beta.remote("app"))], "without a slash");
+
+    let mut following = reach(&alpha.dir, &["sync", &alpha.path("app"), &beta.remote("app")]).spawn().unwrap();
+    // It may start to look only after this change, and then finds it at the start.
+    put("app/later", "1");
+    wait_until("it is there", || Path::new(&beta.path("app/later")).exists());
+    put("app/built/x", "ignored");
+    put("app/later", "22");
+    wait_until("the change is there", || fs::read(beta.path("app/later")).unwrap() == b"22");
+    fs::remove_file(alpha.path("app/later")).unwrap();
+    wait_until("it is gone", || !Path::new(&beta.path("app/later")).exists());
+    fs::rename(alpha.path("app"), alpha.path("old")).unwrap();
+    for (file, there) in [("app/new", "new"), ("app/newer", "newer")] {
+        put(file, there);
+        wait_until("a folder made again is followed", || Path::new(&beta.path(file)).exists());
+    }
+    let _ = (following.kill(), following.wait());
+    assert!(!Path::new(&beta.path("app/built")).exists());
+    beta.refused(&["sync", &beta.path("app"), &alpha.remote("app")], "not allowed");
+}
+
+#[test]
+fn finds_files() {
+    let (alpha, beta) = pair();
+    for (file, text) in [
+        ("shared/one.rs", "first\nlet Needle = 1;\n"),
+        ("shared/deep/two.txt", "a needle in a haystack"),
+        ("shared/.hidden.rs", "needle"),
+        ("shared/.gitignore", "ignored.rs"),
+        ("shared/ignored.rs", "needle"),
+        ("shared/binary", "needle\0"),
+        ("shared/windows.txt", "first\r\nlast\r\n"),
+        ("outside.rs", "needle"),
+        ("user/needle.rs", "needle"),
+    ] {
+        fs::create_dir_all(Path::new(&beta.path(file)).parent().unwrap()).unwrap();
+        fs::write(beta.path(file), text).unwrap();
+    }
+    let search = |args: &[&str]| alpha.ok(&[&["search", &beta.remote("")], args].concat());
+    let (one, two) = (beta.path("shared/one.rs"), beta.path("shared/deep/two.txt"));
+    let outside = beta.path("outside.rs");
+    let all = format!("{outside}\n  1: needle\n{two}\n  1: a needle in a haystack\n{one}\n  2: let Needle = 1;");
+    assert_eq!(search(&["needle"]), all);
+    assert_eq!(search(&[r"Needle\s=", "--name", "*.RS"]), format!("{one}\n  2: let Needle = 1;"));
+    assert_eq!(search(&["--name", "*.rs"]), format!("{outside}\n{one}"));
+    assert_eq!(search(&["^last$"]), format!("{}\n  2: last", beta.path("shared/windows.txt")));
+    assert_eq!(search(&["nothing like it"]), "Nothing found.");
+    alpha.refused(&["search", &beta.remote(""), "("], "regex");
+    fs::write(beta.path("shared/many"), "needle\n".repeat(5000)).unwrap();
+    assert!(search(&["needle"]).lines().count() < 220);
+
+    let gamma = Machine::start("gamma");
+    gamma.join(&beta, "drop", &[]);
+    gamma.refused(&["search", &beta.remote(""), "needle"], "outside your folders");
+    assert!(gamma.ok(&["search", &beta.remote("shared"), "--name", "*.rs"]).ends_with("one.rs"));
 }
 
 struct Mcp {
@@ -450,7 +563,7 @@ impl Drop for Mcp {
 fn agents_run_commands_and_jobs() {
     let (alpha, _beta) = pair();
     let mut agent = Mcp::start(&alpha);
-    assert_eq!(agent.ask("tools/list", json!({}))["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(agent.ask("tools/list", json!({}))["tools"].as_array().unwrap().len(), 11);
     assert!(agent.call("machines", json!({})).contains("beta"));
     assert_eq!(agent.call("run", json!({"machine": "beta", "command": "echo hi"})), "hi");
     let print = format!("{PYTHON} -c \"print('0123456789' * 300000)\"");
@@ -503,24 +616,33 @@ fn forwards_ports() {
     let port = server.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for tcp in server.incoming() {
-            let mut tcp = tcp.unwrap();
-            let mut line = String::new();
-            let _ = BufReader::new(tcp.try_clone().unwrap()).read_line(&mut line);
-            let _ = tcp.write_all(format!("got {line}").as_bytes());
+            std::thread::spawn(move || {
+                let mut tcp = tcp.unwrap();
+                let mut line = String::new();
+                let _ = BufReader::new(tcp.try_clone().unwrap()).read_line(&mut line);
+                let _ = tcp.write_all(format!("got {line}").as_bytes());
+            });
         }
     });
-    alpha.refused(&["forward", "beta", &format!("{port}:{port}")], "is taken");
-    let mut forward = reach(&alpha.dir, &["forward", "beta", &port.to_string()]);
-    let mut forward = forward.stdout(Stdio::piped()).spawn().unwrap();
-    let mut said = String::new();
-    BufReader::new(forward.stdout.take().unwrap()).read_line(&mut said).unwrap();
-    let local: u16 = said.split([':', ' ']).nth(1).unwrap().parse().unwrap();
-    let mut tcp = TcpStream::connect(("127.0.0.1", local)).unwrap();
-    tcp.write_all(b"ping\n").unwrap();
-    let mut line = String::new();
-    let answered = BufReader::new(tcp).read_line(&mut line);
-    let _ = (forward.kill(), forward.wait());
-    assert!(local != port && answered.is_ok() && line == "got ping\n", "{said}{answered:?} {line}");
+    for reverse in [&[][..], &["--reverse"]] {
+        alpha.refused(&[&["forward", "beta", &format!("{port}:{port}")], reverse].concat(), "is taken");
+        let mut forward = reach(&alpha.dir, &[&["forward", "beta", &port.to_string()], reverse].concat());
+        let mut forward = forward.stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        BufReader::new(forward.stdout.take().unwrap()).read_line(&mut said).unwrap();
+        let opened: u16 = said.split([':', ' ']).nth(1).unwrap().parse().unwrap();
+        assert!(opened != port, "{said}");
+        // Some of them wait their turn, since each says something only once all are connected.
+        let mut all: Vec<_> = (0..10).map(|_| TcpStream::connect(("127.0.0.1", opened)).unwrap()).collect();
+        for (number, tcp) in all.iter_mut().enumerate().rev() {
+            tcp.write_all(format!("{number}\n").as_bytes()).unwrap();
+            let mut line = String::new();
+            BufReader::new(tcp).read_line(&mut line).unwrap();
+            assert_eq!(line, format!("got {number}\n"), "{said}");
+        }
+        let _ = (forward.kill(), forward.wait());
+        wait_until("the port is closed", || TcpStream::connect(("127.0.0.1", opened)).is_err());
+    }
 }
 
 #[test]

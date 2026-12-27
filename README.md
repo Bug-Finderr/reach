@@ -67,7 +67,11 @@ reach run mac -f '~/work/app' git status   # in a folder; several arguments run 
 reach shell mac                     # a terminal
 reach copy project mac:~/work/      # files or folders, only what changed
 reach copy mac:~/Desktop/a.png .
+reach sync project mac:~/work/project   # keeps it like the one here until you press Ctrl+C
+reach search mac:~/work 'TODO' --name '*.rs'
 reach forward mac 3000              # the Mac's port 3000, here
+reach forward mac 3000 --reverse    # this computer's port 3000, on the Mac
+reach clipboard on                  # copy on one, paste on the other
 reach screen mac get_desktop_state --out screen.png
 ```
 
@@ -78,9 +82,13 @@ claude mcp add --scope user reach -- reach mcp
 codex mcp add reach -- reach mcp
 ```
 
-The agent gets `machines`, `run`, `job`, `read`, `write`, `edit`, `copy`, `screen` and `forward`. A command that takes long becomes a job, which goes on after the agent leaves.
+The agent gets `machines`, `run`, `job`, `read`, `search`, `write`, `edit`, `copy`, `sync`, `screen` and `forward`. A command that takes long becomes a job, which goes on after the agent leaves.
 
 **Unplugging the cable doesn't stop the work.** Commands, terminals, copies, forwarded ports and the screen go on where they were, over the network if both machines are on one, and over the cable again once it is back. They wait up to 10 minutes for the other machine to come back.
+
+**`sync` goes one way.** It leaves out `.git` and what git ignores. The folder you name first wins: changes and removals there are repeated in the other one. It only removes what it brought there or found there already the same, and forgets what that was when reach restarts there.
+
+**The clipboard** is shared between two machines once `reach clipboard on` has run on both, and only with machines that may `control` this one. It carries text and pictures up to 8K. What password managers mark as secret stays where it is. No mode asks about it.
 
 ## Who may do what
 

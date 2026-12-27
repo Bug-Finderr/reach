@@ -1,20 +1,25 @@
 //! What the command line and the MCP server do on other machines.
 
-use std::fmt::Write;
+use std::{fmt::Write, path::PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Error, Result, bail};
+use notify::{RecursiveMode, Watcher};
+use same_file::Handle;
 use serde::de::DeserializeOwned;
 use tokio::{
-    net::{TcpListener, TcpStream},
-    time::{Duration, sleep, timeout},
+    net::TcpStream,
+    sync::mpsc,
+    task::JoinHandle,
+    time::{Duration, Instant, sleep, timeout},
 };
 
 use crate::{
     config::{Scope, expand},
     files,
     local::{self, open},
-    node::pipe_tcp,
-    wire::{Copied, Found, Info, Local, Request, Status, answer},
+    net::{self, listen_here},
+    node::{SECOND, pipe_tcp},
+    wire::{Copied, Found, Info, Local, Request, Status, Stream, answer},
 };
 
 pub async fn ask<T: DeserializeOwned>(scope: Scope, machine: &str, request: &Request) -> Result<T> {
@@ -24,7 +29,7 @@ pub async fn ask<T: DeserializeOwned>(scope: Scope, machine: &str, request: &Req
 pub async fn read(scope: Scope, machine: &str, path: &str, from: u64, max: u64) -> Result<(Vec<u8>, u64)> {
     let mut stream = open(scope, machine, &Request::Read { path: path.into(), from, max }).await?;
     let size = answer(&mut stream.r).await?;
-    Ok((files::recv_data(&mut stream.r).await?, size))
+    Ok((files::recv_data(&mut stream.r, files::MAX_TEXT).await?, size))
 }
 
 pub async fn write(scope: Scope, machine: &str, path: &str, data: &[u8], append: bool) -> Result<()> {
@@ -47,22 +52,25 @@ fn name_of(path: &str) -> Result<String> {
     Ok(name.into())
 }
 
+fn here(path: &str) -> Result<PathBuf> {
+    if path.starts_with('~') { expand(path) } else { Ok(std::path::absolute(path)?) }
+}
+
 pub async fn copy(scope: Scope, from: &str, to: &str) -> Result<Copied> {
-    let here = |path: &str| if path.starts_with('~') { expand(path) } else { Ok(std::path::absolute(path)?) };
     match (split(from), split(to)) {
         (None, Some((machine, path))) => {
             let from = here(from)?;
             let name = name_of(&from.to_string_lossy())?;
             let mut stream = open(scope, machine, &Request::Put { path: path.into(), name }).await?;
             answer::<()>(&mut stream.r).await?;
-            files::send_tree(from, &mut stream.r, &mut stream.w).await
+            files::send_tree(from, true, &mut stream.r, &mut stream.w).await
         }
         (Some((machine, path)), None) => {
             let name = name_of(path)?;
-            let place = here(to)?;
+            let place = files::place(here(to)?, to.ends_with(['/', '\\']), &name)?;
             let mut stream = open(scope, machine, &Request::Get { path: path.into() }).await?;
             answer::<()>(&mut stream.r).await?;
-            files::recv_tree(place, to.ends_with(['/', '\\']), &name, true, &mut stream.r, &mut stream.w).await
+            files::recv_tree(place, true, &mut stream.r, &mut stream.w).await
         }
         (Some(_), Some(_)) => bail!("one side must be on this machine"),
         (None, None) => bail!("one side must be on another machine, like `mac:~/Downloads`"),
@@ -70,14 +78,7 @@ pub async fn copy(scope: Scope, from: &str, to: &str) -> Result<Copied> {
 }
 
 pub async fn forward(scope: Scope, machine: String, host: String, port: u16, local: Option<u16>) -> Result<u16> {
-    let wanted = local.unwrap_or(port);
-    // The system may let this take 127.0.0.1 away from a server that listens on every address.
-    let taken = timeout(Duration::from_millis(200), TcpStream::connect(("127.0.0.1", wanted))).await;
-    let listener = match TcpListener::bind(("127.0.0.1", wanted)).await {
-        Ok(listener) if !matches!(taken, Ok(Ok(_))) => listener,
-        _ if local.is_some() => bail!("port {wanted} is taken"),
-        _ => TcpListener::bind(("127.0.0.1", 0)).await?,
-    };
+    let listener = listen_here(local.unwrap_or(port), local.is_some()).await?;
     let at = listener.local_addr()?.port();
     tokio::spawn(async move {
         loop {
@@ -101,10 +102,124 @@ pub async fn forward(scope: Scope, machine: String, host: String, port: u16, loc
     Ok(at)
 }
 
+/// Like `forward`, but the port opens there and leads here, until the task ends with what went wrong.
+pub async fn offer(
+    scope: Scope,
+    machine: String,
+    host: String,
+    port: u16,
+    there: Option<u16>,
+) -> Result<(u16, JoinHandle<Error>)> {
+    let group = u64::from_le_bytes(net::random()?);
+    let listen = async move |port, exact| {
+        let mut stream = open(scope, &machine, &Request::Listen { port, exact, group }).await?;
+        let at: u16 = answer(&mut stream.r).await?;
+        anyhow::Ok((stream, at))
+    };
+    let (mut waiting, at) = listen(there.unwrap_or(port), there.is_some()).await?;
+    let task = tokio::spawn(async move {
+        loop {
+            // The next connection is waited for before this one is used: with none open, the port would close.
+            let next = match answer::<()>(&mut waiting.r).await {
+                Ok(()) => listen(at, true).await,
+                Err(e) => Err(e),
+            };
+            let mut stream = match next {
+                Ok((next, _)) => std::mem::replace(&mut waiting, next),
+                Err(e) => return e,
+            };
+            let host = host.clone();
+            tokio::spawn(async move {
+                match TcpStream::connect((&*host, port)).await {
+                    Ok(tcp) => drop(pipe_tcp(tcp, &mut stream).await),
+                    Err(e) => eprintln!("{host}:{port}: {e}"),
+                }
+            });
+        }
+    });
+    Ok((at, task))
+}
+
+/// A folder on another machine that is kept like one here, without what git ignores.
+pub struct Mirror {
+    from: PathBuf,
+    stream: Stream,
+}
+
+impl Mirror {
+    pub async fn open(scope: Scope, from: &str, to: &str) -> Result<Mirror> {
+        let from = here(from)?;
+        let (None, Some((machine, path))) = (split(&from.to_string_lossy()), split(to)) else {
+            bail!("name a folder here first, and then the one on the other machine, like `mac:~/work/app`");
+        };
+        if !from.is_dir() {
+            bail!("{} is not a folder", from.display());
+        }
+        if path.ends_with(['/', '\\']) {
+            let name = name_of(&from.to_string_lossy())?;
+            bail!("name the folder itself, without a slash at the end, like `{machine}:{path}{name}`");
+        }
+        // The other machine remembers it by this name.
+        let name = from.canonicalize()?.to_string_lossy().into_owned();
+        let mut stream = open(scope, machine, &Request::Sync { path: path.into(), from: name }).await?;
+        answer::<()>(&mut stream.r).await?;
+        Ok(Mirror { from, stream })
+    }
+
+    pub async fn update(&mut self) -> Result<Copied> {
+        // A file in its place would replace the whole folder there.
+        if !self.from.is_dir() {
+            bail!("{} is not a folder any more", self.from.display());
+        }
+        files::send_tree(self.from.clone(), false, &mut self.stream.r, &mut self.stream.w).await
+    }
+
+    /// Updates it after each change, until something goes wrong.
+    pub async fn follow(mut self, mut updated: impl FnMut(Copied)) -> Result<()> {
+        let (tell, mut changes) = mpsc::channel(1);
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // On Linux, reading the files here counts as an event too.
+            if event.is_ok_and(|event| !event.kind.is_access()) {
+                let _ = tell.try_send(());
+            }
+        })?;
+        let mut watched = None;
+        loop {
+            // A build can remove it for a while, and then it is another folder with the same name.
+            let now = Handle::from_path(&self.from).ok().filter(|_| self.from.is_dir());
+            if now.is_none() {
+                sleep(SECOND).await;
+                continue;
+            }
+            if now != watched {
+                let _ = watcher.unwatch(&self.from);
+                watcher.watch(&self.from, RecursiveMode::Recursive)?;
+                watched = now;
+            }
+            let began = Instant::now();
+            let copied = self.update().await?;
+            // A file can be in use for a moment.
+            let again = (!copied.problems.is_empty()).then(|| (began.elapsed() * 10).max(5 * SECOND));
+            updated(copied);
+            let began = Instant::now();
+            while timeout(SECOND, changes.recv()).await.is_err()
+                && again.is_none_or(|again| began.elapsed() < again)
+                && Handle::from_path(&self.from).ok() == watched
+            {}
+            // A build or a checkout changes much at once.
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(2)
+                && timeout(Duration::from_millis(200), changes.recv()).await.is_ok()
+            {}
+        }
+    }
+}
+
 pub async fn status(scope: Scope) -> Result<String> {
     let status: Status = local::ask(scope, &Local::Status).await?;
     let mode = format!("{:?}", status.mode).to_lowercase();
-    let mut shown = format!("This machine is {}, in {mode} mode.\n", status.name);
+    let clipboard = if status.clipboard { " It shares its clipboard." } else { "" };
+    let mut shown = format!("This machine is {}, in {mode} mode.{clipboard}\n", status.name);
     if status.machines.is_empty() {
         shown += "No other machines yet. Pair one with `reach invite` there and `reach join` here.";
     }
@@ -127,6 +242,9 @@ pub fn summary(copied: &Copied) -> String {
     let mut shown = format!("{} files, {:.1} MB", copied.files, copied.bytes as f64 / 1e6);
     if copied.unchanged > 0 {
         shown += &format!(", {} already up to date", copied.unchanged);
+    }
+    if copied.removed > 0 {
+        shown += &format!(", {} removed", copied.removed);
     }
     shown
 }

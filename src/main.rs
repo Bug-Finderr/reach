@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod cable;
 mod client;
+mod clipboard;
 mod config;
 mod files;
 mod install;
@@ -12,6 +13,7 @@ mod node;
 mod person;
 mod run;
 mod screen;
+mod search;
 mod ui;
 mod wire;
 
@@ -77,12 +79,28 @@ enum Action {
     Shell { machine: String },
     /// Copy files or folders: write the other side as machine:path
     Copy { from: String, to: String },
+    /// Keep a folder on another machine like one here, without what git ignores, until you press Ctrl+C
+    Sync { from: String, to: String },
+    /// Find files on another machine: write the folder as machine:path
+    Search {
+        place: String,
+        /// Regular expression to look for in files
+        text: Option<String>,
+        /// Only files with a name like this, such as *.rs
+        #[arg(short, long)]
+        name: Option<String>,
+    },
     /// Bring a port from another machine to this one
     Forward {
         machine: String,
-        /// 3000, 8080:3000, or 8080:host:3000 (local:remote)
+        /// 3000, 8080:3000, or 8080:host:3000 (where it opens:where it leads)
         port: String,
+        /// Open it there, and lead it here
+        #[arg(short, long)]
+        reverse: bool,
     },
+    /// Show or change whether what you copy can be pasted on your other machines, and the other way round
+    Clipboard { state: Option<Switch> },
     /// Use a screen: list the tools, or call one with JSON arguments
     Screen {
         machine: String,
@@ -108,6 +126,12 @@ enum Action {
     #[cfg(windows)]
     #[command(hide = true)]
     ReleaseCable,
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() {
@@ -178,7 +202,29 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
             );
             return Ok(i32::from(!copied.problems.is_empty()));
         }
-        Action::Forward { machine, port } => {
+        Action::Sync { from, to } => {
+            let mut shown = None;
+            let show = |copied: wire::Copied| {
+                if copied.files + copied.removed > 0 || shown.is_none() {
+                    println!("{}", client::summary(&copied));
+                }
+                if shown.as_ref() != Some(&copied.problems) {
+                    copied.problems.iter().for_each(|problem| eprintln!("problem: {problem}"));
+                }
+                shown = Some(copied.problems);
+            };
+            client::Mirror::open(scope, &from, &to).await?.follow(show).await?;
+        }
+        Action::Search { place, text, name } => {
+            let (machine, path) = client::split(&place).context("write the folder as machine:path")?;
+            let search = Request::Search { path: path.into(), text, name };
+            println!("{}", client::ask::<String>(scope, machine, &search).await?);
+        }
+        Action::Clipboard { state } => {
+            let on: bool = local::ask(scope, &Local::Clipboard { on: state.map(|s| s == Switch::On) }).await?;
+            println!("{}", if on { "on" } else { "off" });
+        }
+        Action::Forward { machine, port, reverse } => {
             let parts: Vec<&str> = port.split(':').collect();
             let (local, host, remote) = match parts[..] {
                 [port] => (None, "127.0.0.1", port),
@@ -187,8 +233,15 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
                 _ => bail!("write the port as 3000, 8080:3000 or 8080:host:3000"),
             };
             let local = local.map(str::parse).transpose()?;
-            let at = client::forward(scope, machine.clone(), host.into(), remote.parse()?, local).await?;
-            println!("127.0.0.1:{at} reaches {host}:{remote} from {machine}. Press Ctrl+C to stop.");
+            let (remote, name) = (remote.parse()?, machine.clone());
+            if reverse {
+                let (at, ended) = client::offer(scope, name, host.into(), remote, local).await?;
+                println!("127.0.0.1:{at} on {machine} reaches {host}:{remote} from here. Press Ctrl+C to stop.");
+                return Err(ended.await?);
+            } else {
+                let at = client::forward(scope, name, host.into(), remote, local).await?;
+                println!("127.0.0.1:{at} reaches {host}:{remote} from {machine}. Press Ctrl+C to stop.");
+            }
             std::future::pending::<()>().await;
         }
         Action::Screen { machine, tool, arguments, out } => {
