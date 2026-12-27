@@ -20,7 +20,12 @@ pub async fn ask<T: DeserializeOwned>(scope: Scope, question: &Local) -> Result<
 
 pub async fn open(scope: Scope, machine: &str, request: &Request) -> Result<Stream> {
     let mut stream = connect(scope).await?;
-    send_json(&mut stream.w, &Local::Open { machine: machine.into() }).await?;
+    let copy = match request {
+        Request::Put { name, .. } => Some(name.clone()),
+        Request::Get { path } => path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().map(Into::into),
+        _ => None,
+    };
+    send_json(&mut stream.w, &Local::Open { machine: machine.into(), copy }).await?;
     answer::<()>(&mut stream.r).await?;
     // A machine that refuses may have hung up by now, and its answer, which is read next, says why.
     let _ = send_json(&mut stream.w, request).await;

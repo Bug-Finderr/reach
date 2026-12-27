@@ -103,7 +103,8 @@ pub async fn forward(scope: Scope, machine: String, host: String, port: u16, loc
 
 pub async fn status(scope: Scope) -> Result<String> {
     let status: Status = local::ask(scope, &Local::Status).await?;
-    let mut shown = format!("This machine is {}.\n", status.name);
+    let mode = format!("{:?}", status.mode).to_lowercase();
+    let mut shown = format!("This machine is {}, in {mode} mode.\n", status.name);
     if status.machines.is_empty() {
         shown += "No other machines yet. Pair one with `reach invite` there and `reach join` here.";
     }

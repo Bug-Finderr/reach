@@ -36,6 +36,19 @@ pub enum Right {
     Forward,
 }
 
+/// When the person at this machine is asked first (see `ask`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Before the screen is used, and before a copy moves from the cable to the network. No answer means yes
+    #[default]
+    Default,
+    /// Also before commands and changes, and no answer to those means no
+    Ask,
+    /// Never
+    Bypass,
+}
+
 impl fmt::Display for Right {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(&format!("{self:?}").to_lowercase())
@@ -72,6 +85,8 @@ pub struct Config {
     #[serde(default = "yes")]
     pub cable: bool,
     #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
     pub peers: BTreeMap<String, Peer>,
@@ -85,22 +100,26 @@ fn yes() -> bool {
     true
 }
 
-pub struct Access(Vec<Group>);
+pub struct Access {
+    groups: Vec<Group>,
+    /// Whether commands need a yes from the person first.
+    asks: bool,
+}
 
 impl Access {
     pub fn rights(&self) -> BTreeSet<Right> {
-        self.0.iter().flat_map(|g| g.can.iter().copied()).collect()
+        self.groups.iter().flat_map(|g| g.can.iter().copied()).collect()
     }
 
     pub fn check(&self, right: Right) -> Result<()> {
-        if !self.0.iter().any(|g| g.can.contains(&right)) {
+        if !self.groups.iter().any(|g| g.can.contains(&right)) {
             bail!("not allowed: this machine has not given you `{right}`");
         }
         Ok(())
     }
 
     pub fn everywhere(&self, right: Right) -> bool {
-        self.0.iter().any(|g| g.can.contains(&right) && g.folders.is_empty())
+        self.groups.iter().any(|g| g.can.contains(&right) && g.folders.is_empty())
     }
 
     pub fn path(&self, right: Right, path: &str) -> Result<PathBuf> {
@@ -109,7 +128,7 @@ impl Access {
         // Windows sends the person's password hash to the server of any network path it looks at.
         if let Some(Component::Prefix(start)) = path.components().next()
             && !matches!(start.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-            && self.check(Right::Run).is_err()
+            && (self.asks || self.check(Right::Run).is_err())
         {
             bail!("not allowed: {} is not on a drive of this machine", path.display());
         }
@@ -123,7 +142,7 @@ impl Access {
         let inside = |folder: &PathBuf| {
             expand(&folder.to_string_lossy()).is_ok_and(|f| f.canonicalize().is_ok_and(|f| real.starts_with(f)))
         };
-        if !self.0.iter().any(|g| g.can.contains(&right) && g.folders.iter().any(inside)) {
+        if !self.groups.iter().any(|g| g.can.contains(&right) && g.folders.iter().any(inside)) {
             bail!("not allowed: {} is outside your folders", path.display());
         }
         Ok(real)
@@ -218,7 +237,8 @@ impl Scope {
                 let (port, suffix) = if self == Scope::System { (4748, "-admin") } else { (4747, "") };
                 let name = clean_name(&hostname()) + suffix;
                 let (groups, peers) = (BTreeMap::new(), BTreeMap::new());
-                let config = Config { name, port, listen: every_address(), cable: true, groups, peers };
+                let (listen, mode) = (every_address(), Mode::default());
+                let config = Config { name, port, listen, cable: true, mode, groups, peers };
                 self.save(&config)?;
                 Ok(config)
             }
@@ -272,7 +292,8 @@ impl Config {
     }
 
     pub fn access(&self, scope: Scope, peer: &Peer) -> Access {
-        Access(peer.groups.iter().filter_map(|g| self.group(scope, g).ok()).collect())
+        let groups = peer.groups.iter().filter_map(|g| self.group(scope, g).ok()).collect();
+        Access { groups, asks: self.mode == Mode::Ask }
     }
 
     pub fn add_peer(&mut self, name: &str, peer: Peer) -> String {
@@ -314,7 +335,7 @@ pub fn hostname() -> String {
 }
 
 /// Replaces a file in one step, readable only by its owner. On Windows the folder's own permissions do that.
-fn write_private(file: &Path, data: &[u8]) -> Result<()> {
+pub fn write_private(file: &Path, data: &[u8]) -> Result<()> {
     let dir = file.parent().context("no folder")?;
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let temp = file.with_extension("new");

@@ -3,11 +3,14 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    io::{BufRead, BufReader, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -19,6 +22,7 @@ const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 struct Machine {
     name: &'static str,
     dir: PathBuf,
+    port: u16,
     serving: Child,
 }
 
@@ -38,7 +42,7 @@ impl Machine {
         )
         .unwrap();
         let serving = reach(&dir, &["serve"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let machine = Machine { name, dir, serving };
+        let machine = Machine { name, dir, port, serving };
         wait_until("the instance is up", || machine.run(&["status"]).status.success());
         machine
     }
@@ -163,6 +167,107 @@ fn commands_end_with_their_caller_and_with_its_rights() {
     assert!(agent.call("write", write).contains("does not know you"));
 }
 
+/// Stands between two machines, so that a test can break their connections.
+#[derive(Clone, Default)]
+struct Middle {
+    open: Arc<Mutex<Vec<TcpStream>>>,
+    /// Connections end once they carried this many bytes one way.
+    limit: Arc<AtomicUsize>,
+    /// Connections made before this one pass nothing on any more, though they stay open.
+    frozen: Arc<AtomicU32>,
+}
+
+impl Middle {
+    fn between(from: &Machine, to: &Machine) -> Middle {
+        let middle = Middle::default();
+        middle.limit.store(usize::MAX, Ordering::Relaxed);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = from.path("user/config.toml");
+        let (there, here) = (to.port, listener.local_addr().unwrap().port());
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, text.replace(&format!("port = {there}"), &format!("port = {here}"))).unwrap();
+        let accepting = middle.clone();
+        std::thread::spawn(move || {
+            for (number, near) in (1..).zip(listener.incoming()) {
+                let (near, far) = (near.unwrap(), TcpStream::connect(("127.0.0.1", there)).unwrap());
+                for (mut from, mut to) in
+                    [(&near, &far), (&far, &near)].map(|(a, b)| (a.try_clone().unwrap(), b.try_clone().unwrap()))
+                {
+                    let (frozen, limit, mut passed) = (accepting.frozen.clone(), accepting.limit.clone(), 0);
+                    std::thread::spawn(move || {
+                        let mut buf = [0; 16 << 10];
+                        while let Ok(n @ 1..) = from.read(&mut buf) {
+                            while frozen.load(Ordering::Relaxed) >= number {
+                                sleep(Duration::from_millis(50));
+                            }
+                            passed += n;
+                            if to.write_all(&buf[..n]).is_err() || passed > limit.load(Ordering::Relaxed) {
+                                let _ = from.shutdown(Shutdown::Both);
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+                accepting.open.lock().unwrap().extend([near, far]);
+            }
+        });
+        middle
+    }
+
+    fn made(&self) -> u32 {
+        self.open.lock().unwrap().len() as u32 / 2
+    }
+
+    fn cut(&self) {
+        self.open.lock().unwrap().iter().for_each(|tcp| drop(tcp.shutdown(Shutdown::Both)));
+    }
+
+    fn freeze(&self) {
+        self.frozen.store(self.made(), Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn work_goes_on_when_the_connection_breaks() {
+    let (alpha, beta) = pair();
+    let middle = Middle::between(&alpha, &beta);
+    let code = "import sys, time\nfor n in range(8):\n print(n, flush=True)\n time.sleep(0.5)\nprint(sys.stdin.read())";
+    fs::write(beta.path("count.py"), code).unwrap();
+    let count = |freeze: bool| {
+        let command = format!("{PYTHON} '{}'; exit 7", beta.path("count.py"));
+        let mut running = reach(&alpha.dir, &["run", "beta", &command]);
+        let mut running = running.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(running.stdout.take().unwrap()).lines().map(Result::unwrap);
+        assert_eq!(lines.next().unwrap(), "0");
+        if freeze {
+            middle.freeze();
+        } else {
+            middle.cut();
+        }
+        running.stdin.take().unwrap().write_all(b"typed later").unwrap();
+        assert_eq!(lines.collect::<Vec<_>>(), ["1", "2", "3", "4", "5", "6", "7", "typed later"]);
+        assert_eq!(running.wait().unwrap().code(), Some(7));
+    };
+    count(false);
+    count(true);
+
+    // Random enough that packing does not make it smaller.
+    let next = |n: &u64| Some([13, -7, 17].iter().fold(*n, |n, by| n ^ if *by > 0 { n << by } else { n >> -by }));
+    let noise: Vec<u8> = std::iter::successors(Some(1u64), next).take(7_500_000).flat_map(u64::to_le_bytes).collect();
+    fs::write(alpha.path("noise"), &noise).unwrap();
+    middle.limit.store(9_000_000, Ordering::Relaxed);
+    for (from, to, copied) in [
+        (alpha.path("noise"), beta.remote("noise"), beta.path("noise")),
+        (beta.remote("noise"), alpha.path("back"), alpha.path("back")),
+    ] {
+        let before = middle.made();
+        alpha.ok(&["copy", &from, &to]);
+        assert!(middle.made() - before > 5, "it needed only {} connections", middle.made() - before);
+        assert!(fs::read(copied).unwrap() == noise);
+    }
+}
+
 #[test]
 fn rights_hold() {
     let (alpha, beta) = pair();
@@ -224,6 +329,21 @@ fn rights_hold() {
     let join: Vec<_> = code.split(' ').skip(1).collect();
     gamma.ok(&join);
     alpha.refused(&join, "not valid any more");
+}
+
+/// Only here, since no question comes up on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_changes_without_a_yes() {
+    let (alpha, beta) = pair();
+    fs::write(beta.path("note"), "seen").unwrap();
+    beta.ok(&["mode", "ask"]);
+    alpha.refused(&["run", "beta", "echo no"], "asks its person first");
+    alpha.refused(&["copy", &alpha.path("user/config.toml"), &beta.remote("planted")], "asks its person first");
+    assert!(!Path::new(&beta.path("planted")).exists());
+    alpha.ok(&["copy", &beta.remote("note"), &alpha.path("note")]);
+    beta.ok(&["mode", "bypass"]);
+    alpha.ok(&["run", "beta", "echo yes"]);
 }
 
 /// All paths below a folder, with the content of the files.

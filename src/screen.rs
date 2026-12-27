@@ -1,7 +1,7 @@
 //! The screen, mouse and keyboard, through Cua Driver (https://github.com/trycua/cua). Each caller gets its own Cua
 //! process, and the machine with the screen decides which tools it may use.
 
-use std::{path::PathBuf, process::Stdio};
+use std::{path::PathBuf, process::Stdio, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -11,7 +11,11 @@ use tokio::{
     sync::Mutex,
 };
 
-use crate::wire::{Kind, Reader, Stream, answer, recv, reply, send};
+use crate::{
+    net::Id,
+    person::Person,
+    wire::{Kind, Reader, Stream, answer, recv, reply, send},
+};
 
 /// The tools for a caller with `screen` but not `control`.
 const SEEING: &[&str] = &[
@@ -46,9 +50,12 @@ fn driver() -> Result<PathBuf> {
         .context("Cua Driver is not installed on that machine: see https://cua.ai/docs/cua-driver")
 }
 
-/// Returns the line for Cua Driver, or a refusal for the caller.
-fn check(line: &[u8], control: bool) -> Result<String, Value> {
-    // Written out again, so that Cua cannot read a line differently from this check.
+fn refusal(message: &Value, why: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32000, "message": why}})
+}
+
+/// Returns the message for Cua Driver, or a refusal for the caller.
+fn check(line: &[u8], control: bool) -> Result<Value, Value> {
     let message: Value = serde_json::from_slice(line).unwrap_or_default();
     let params = &message["params"];
     let tool = params["name"].as_str().unwrap_or_default();
@@ -63,9 +70,9 @@ fn check(line: &[u8], control: bool) -> Result<String, Value> {
     match needs_control {
         Some(what) if !control => {
             let why = format!("not allowed: `{what}` needs `control`, and you were given `screen` only");
-            Err(json!({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32000, "message": why}}))
+            Err(refusal(&message, &why))
         }
-        _ => Ok(format!("{message}\n")),
+        _ => Ok(message),
     }
 }
 
@@ -80,7 +87,12 @@ async fn next_line(r: &mut Reader, pending: &mut Vec<u8>) -> Result<Option<Vec<u
     }
 }
 
-pub async fn serve(control: bool, Stream { r, w }: &mut Stream) -> Result<()> {
+pub async fn serve(
+    control: bool,
+    person: &Arc<Person>,
+    (id, name): (Id, &str),
+    Stream { r, w }: &mut Stream,
+) -> Result<()> {
     let start = || -> Result<_> {
         let mut command = Command::new(driver()?);
         command.args(["mcp", "--legacy-mcp"]).kill_on_drop(true);
@@ -99,9 +111,19 @@ pub async fn serve(control: bool, Stream { r, w }: &mut Stream) -> Result<()> {
     let asking = async {
         let mut pending = Vec::new();
         while let Some(line) = next_line(r, &mut pending).await? {
-            match check(&line, control) {
-                Ok(line) => {
-                    to_cua.write_all(line.as_bytes()).await?;
+            let mut checked = check(&line, control);
+            if let Ok(message) = &checked
+                && message["method"] == "tools/call"
+            {
+                match person.allows_screen(id, name, control).await {
+                    Ok(()) => person.light(),
+                    Err(why) => checked = Err(refusal(message, &format!("{why:#}"))),
+                }
+            }
+            match checked {
+                // Written out again, so that Cua cannot read a line differently from this check.
+                Ok(message) => {
+                    to_cua.write_all(format!("{message}\n").as_bytes()).await?;
                     to_cua.flush().await?;
                 }
                 Err(refusal) => {
@@ -223,6 +245,6 @@ mod tests {
         }
         // Cua could act on the first of two names, though the check goes by the last.
         let twice = look.replace(r#""name""#, r#""name":"click","name""#);
-        assert!(!check(twice.as_bytes(), false).unwrap().contains("click"));
+        assert!(!check(twice.as_bytes(), false).unwrap().to_string().contains("click"));
     }
 }

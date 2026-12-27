@@ -4,12 +4,15 @@ mod client;
 mod config;
 mod files;
 mod install;
+mod line;
 mod local;
 mod mcp;
 mod net;
 mod node;
+mod person;
 mod run;
 mod screen;
+mod ui;
 mod wire;
 
 use std::io::{IsTerminal, Read, Write, stderr, stdin, stdout};
@@ -18,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tokio::{io::AsyncWriteExt, sync::mpsc};
 
-use config::Scope;
+use config::{Mode, Scope};
 use files::whole_characters;
 use wire::{Exit, Kind, Local, Request, Resize, Run, Stream, answer, recv, send, send_json};
 
@@ -56,6 +59,8 @@ enum Action {
     Remove { machine: String },
     /// Give a machine another name here
     Rename { machine: String, to: String },
+    /// Show or change when you are asked before another machine does something here
+    Mode { mode: Option<Mode> },
     /// Run a command: one argument goes to the shell, several run as they are
     Run {
         machine: String,
@@ -96,6 +101,9 @@ enum Action {
     Install,
     /// Stop reach and take it off this machine (needs an administrator)
     Uninstall,
+    #[cfg(any(windows, target_os = "macos"))]
+    #[command(hide = true)]
+    Glow,
     /// Give the Mac's USB port its usual Windows driver back
     #[cfg(windows)]
     #[command(hide = true)]
@@ -137,6 +145,10 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
         Action::Remove { machine } => local::ask(scope, &Local::Remove { machine }).await?,
         Action::Rename { machine, to } => {
             println!("{}", local::ask::<String>(scope, &Local::Rename { machine, to }).await?);
+        }
+        Action::Mode { mode } => {
+            let mode: Mode = local::ask(scope, &Local::Mode { mode }).await?;
+            println!("{}", format!("{mode:?}").to_lowercase());
         }
         Action::Run { machine, folder, shell, mut command } => {
             let command = match command.len() {
@@ -204,6 +216,8 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
         Action::Serve => serve(scope).await?,
         Action::Install => install::install()?,
         Action::Uninstall => install::uninstall()?,
+        #[cfg(any(windows, target_os = "macos"))]
+        Action::Glow => ui::glow()?,
         #[cfg(windows)]
         Action::ReleaseCable => cable::release(&scope.dir()?)?,
     }

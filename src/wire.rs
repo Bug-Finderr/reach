@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 
-use crate::config::Right;
+use crate::config::{Mode, Right};
 
 const MAX_FRAME: usize = 32 << 20;
 pub const HEAD: usize = 5;
@@ -22,6 +22,10 @@ pub enum Kind {
     Eof,
     /// The current file could not be read to the end; the payload says why.
     Broken,
+    /// How much has arrived so far (see `line`).
+    Got,
+    /// The sender has left and reads nothing more.
+    Goodbye,
 }
 
 pub type Reader = Pin<Box<dyn AsyncRead + Send>>;
@@ -54,6 +58,8 @@ pub fn read_head(head: [u8; HEAD]) -> Result<(Kind, usize)> {
         3 => Kind::Stderr,
         4 => Kind::Eof,
         5 => Kind::Broken,
+        6 => Kind::Got,
+        7 => Kind::Goodbye,
         k => bail!("unknown message kind {k}"),
     };
     let len = u32::from_le_bytes(head[1..].try_into()?) as usize;
@@ -82,7 +88,8 @@ pub async fn recv(r: &mut Reader) -> Result<Option<(Kind, Vec<u8>)>> {
         Err(e) => return Err(e.into()),
     }
     let (kind, len) = read_head(head)?;
-    let mut data = Vec::with_capacity(len);
+    // Not all of `len` yet: anyone can claim a lot and send nothing.
+    let mut data = Vec::with_capacity(len.min(256 << 10));
     let complete = r.take(len as u64).read_to_end(&mut data).await? == len;
     Ok(complete.then_some((kind, data)))
 }
@@ -100,6 +107,21 @@ pub async fn reply<T: Serialize, E: fmt::Display>(w: &mut Writer, result: Result
 
 pub async fn answer<T: DeserializeOwned>(r: &mut Reader) -> Result<T> {
     recv_json::<Result<T, String>>(r).await?.map_err(|e| anyhow!(e))
+}
+
+/// Starts every connection.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Hello {
+    pub stream: u64,
+    /// How much of the stream has arrived, or None for a new one.
+    pub got: Option<u64>,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Welcome {
+    pub got: u64,
+    pub hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,8 +282,14 @@ pub enum Local {
     /// Everything after this goes to a new stream on that machine.
     Open {
         machine: String,
+        /// What this copies, if it is a copy: the person may not want it on a slower network.
+        copy: Option<String>,
     },
     Status,
+    /// Changes it, if one is given.
+    Mode {
+        mode: Option<Mode>,
+    },
     Invite {
         groups: Vec<String>,
     },
@@ -285,6 +313,7 @@ pub enum Local {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Status {
     pub name: String,
+    pub mode: Mode,
     pub machines: Vec<Machine>,
 }
 
