@@ -458,7 +458,7 @@ fn finds_files() {
         ("shared/deep/two.txt", "a needle in a haystack"),
         ("shared/.hidden.rs", "needle"),
         ("shared/.gitignore", "ignored.rs"),
-        ("shared/ignored.rs", "needle"),
+        (if cfg!(target_os = "linux") { "shared/ignored.rs" } else { "shared/Ignored.rs" }, "needle"),
         ("shared/binary", "needle\0"),
         ("shared/windows.txt", "first\r\nlast\r\n"),
         ("outside.rs", "needle"),

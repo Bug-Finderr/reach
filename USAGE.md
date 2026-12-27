@@ -105,9 +105,9 @@ reach screen mac help '{"tool":"get_desktop_state"}'
 reach screen mac get_desktop_state --out screen.png
 ```
 
-Install [Cua Driver](https://cua.ai/docs/cua-driver) on the machine whose screen you want to use. On a Mac, give it Accessibility and Screen Recording access once.
+Install [Cua Driver](https://cua.ai/docs/cua-driver) on the machine whose screen you want to use. On a Mac, give it Accessibility and Screen Recording access once. On Windows, use the usual instance for this, not the `-admin` one.
 
-The first command lists the driver's tools. The second shows what one takes. Give the tool name followed by its arguments as JSON, or leave them out for `{}`. Use `-o` or `--out` to save a returned picture here. If the tool returns no picture, that option gives an error.
+The first command lists the driver's tools. The second shows what one takes. Give the tool name followed by its arguments as JSON, or leave them out for `{}`. In Windows PowerShell 5.1, put `\` before each inner quote: `'{\"tool\":\"get_desktop_state\"}'`. Use `-o` or `--out` to save a returned picture here. If the tool returns no picture, that option gives an error.
 
 The right [`screen`](#who-may-do-what) allows only the tools that look. Mouse and keyboard actions need `control`, and so does saving a picture on the other machine.
 
@@ -246,7 +246,7 @@ Only `ask` holds back a machine with `run`. In the other modes it could change t
 
 ## What macOS asks
 
-If a command waits the first time it uses the local network, Desktop, Documents or Downloads, look at the Mac's screen. macOS asks once for each. To allow them together and reach folders such as Mail, add `/Library/PrivilegedHelperTools/reach` under Full Disk Access.
+If a command waits the first time it uses the local network, Desktop, Documents or Downloads, look at the Mac's screen. macOS asks once for each. To allow the folders together and reach others such as Mail, add `/Library/PrivilegedHelperTools/reach` under Full Disk Access. The local network has its own setting, under Privacy & Security, Local Network.
 
 ## The admin instance
 
@@ -300,7 +300,7 @@ The log also shows pairing, startup and changes of connection. For USB problems 
 
 ## Update or remove reach
 
-To update, repeat [Install](README.md#install) with the new download. `install` uses the copy you run. It restarts both instances. Windows keeps them running with scheduled tasks and adds a TCP firewall rule for reach on all networks. macOS uses a launch agent and a system daemon.
+To update, repeat [Install](README.md#install) with the new download, on both machines. `install` uses the copy you run. It restarts both instances. Windows keeps them running with scheduled tasks and adds a TCP firewall rule for reach on all networks. macOS uses a launch agent and a system daemon.
 
 Run `reach uninstall` as yourself and approve the administrator request. It stops both instances and removes the installed program and its startup entries. Windows also removes the firewall rule and restores the usual USB driver. Wait for the Windows message that removal is complete.
 

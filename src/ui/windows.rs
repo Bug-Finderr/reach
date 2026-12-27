@@ -108,6 +108,8 @@ unsafe extern "system" fn on_dialog(window: HWND, event: u32, passed: WPARAM, _:
         // On top, but like TDF_NO_SET_FOREGROUND without taking the keyboard: the next key must not answer it.
         TDN_CREATED => unsafe {
             SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // Windows hides the first window shown by a program that was started hidden, so that is not the dialog's own.
+            ShowWindow(window, SW_SHOWNOACTIVATE);
         },
         TDN_TIMER => {
             let left = asked.question.seconds.saturating_sub(passed as u32 / 1000);

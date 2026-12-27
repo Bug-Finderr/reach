@@ -64,7 +64,7 @@ Each machine goes by its computer name. `reach status` shows it, and `reach rena
 reach run mac 'uname -a'
 reach copy project mac:~/work/
 reach sync project mac:~/work/project   # keeps it like the one here
-reach clipboard on                      # copy on one, paste on the other
+reach clipboard on                      # on both, each allowed to use the other
 ```
 
 For an agent, on the machine where it works:

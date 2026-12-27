@@ -182,6 +182,8 @@ pub fn walk(root: &Path, all: bool) -> WalkBuilder {
     // In a repo, a list above it does not count.
     let in_repo = root.ancestors().any(|folder| folder.join(".git").exists());
     let mut walk = WalkBuilder::new(root);
+    // As git does on these systems, where `Built` and `built` are the same folder.
+    walk.ignore_case_insensitive(!cfg!(target_os = "linux"));
     walk.require_git(in_repo).parents(in_repo).filter_entry(move |entry| {
         let folder = entry.file_type().is_some_and(|t| t.is_dir());
         !(folder && is_private(entry.path())) && (all || entry.file_name() != ".git")
