@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -44,14 +44,15 @@ struct Drive {
 struct Heard {
     /// Why a connection to the other machine failed since the last look.
     failed: Mutex<Option<String>>,
-    is_open: AtomicBool,
+    /// How many connections to it are open. An old one can end after a new one came.
+    open: AtomicUsize,
     is_shown: AtomicBool,
 }
 
 impl Heard {
     async fn is_back(&self) -> bool {
         for _ in 0..20 {
-            if self.is_open.load(Ordering::Relaxed) {
+            if self.open.load(Ordering::Relaxed) > 0 {
                 return true;
             }
             sleep(SECOND / 10).await;
@@ -148,12 +149,12 @@ async fn connect(node: &Arc<Node>, name: &str, writes: bool) -> Result<Drive> {
                     let (mut stream, ..) = node.open(&machine, None, 15 * SECOND).await?;
                     send_json(&mut stream.w, &*request).await?;
                     answer::<()>(&mut stream.r).await?;
-                    tell.is_open.store(true, Ordering::Relaxed);
-                    pipe_tcp(tcp, &mut stream).await
+                    tell.open.fetch_add(1, Ordering::Relaxed);
+                    let ended = pipe_tcp(tcp, &mut stream).await;
+                    tell.open.fetch_sub(1, Ordering::Relaxed);
+                    ended
                 };
-                let ended = carried.await;
-                tell.is_open.store(false, Ordering::Relaxed);
-                if let Err(e) = ended {
+                if let Err(e) = carried.await {
                     *tell.failed.lock().unwrap() = Some(format!("{e:#}"));
                     // Until then, `keep` waits for the system here to say so.
                     if tell.is_shown.load(Ordering::Relaxed) {
