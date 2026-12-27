@@ -182,7 +182,7 @@ impl Tree {
 }
 
 /// Stops something when the work with it breaks off, however that happens.
-struct Stop<F: FnMut()>(Option<F>);
+pub struct Stop<F: FnMut()>(pub Option<F>);
 
 impl<F: FnMut()> Drop for Stop<F> {
     fn drop(&mut self) {

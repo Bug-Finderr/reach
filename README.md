@@ -78,7 +78,9 @@ claude mcp add --scope user reach -- reach mcp
 codex mcp add reach -- reach mcp
 ```
 
-The agent gets `machines`, `run`, `job`, `read`, `write`, `edit`, `copy`, `screen` and `forward`. A command that takes long becomes a job, which goes on if the connection drops.
+The agent gets `machines`, `run`, `job`, `read`, `write`, `edit`, `copy`, `screen` and `forward`. A command that takes long becomes a job, which goes on after the agent leaves.
+
+**Unplugging the cable doesn't stop the work.** Commands, terminals, copies, forwarded ports and the screen go on where they were, over the network if both machines are on one, and over the cable again once it is back. They wait up to 10 minutes for the other machine to come back.
 
 ## Who may do what
 
@@ -111,6 +113,22 @@ folders = ["~/work"]
 
 `reach.log` in the same folder has a line for each request from another machine.
 
+## When you are asked
+
+`reach mode` shows how much a machine asks the person in front of it, and `reach mode ask` changes it. Each machine has its own.
+
+| Mode | Using the screen | Moving a copy from the cable to the network | Commands, changes and connections |
+|---|---|---|---|
+| `default` | asks, and goes ahead after 5 seconds | asks, and goes ahead after 10 seconds | doesn't ask |
+| `ask` | asks, and refuses after 30 seconds | asks, and goes ahead after 10 seconds | asks, and refuses after 30 seconds |
+| `bypass` | doesn't ask | doesn't ask | doesn't ask |
+
+The screen is asked for again once nobody has used it for 10 minutes. In `ask` mode, one answer can allow everything for 15 minutes. The admin instance has a mode of its own: `reach --system mode ask`.
+
+The edges of the screen glow while another machine uses it, in every mode. Screenshots leave the glow out, so it doesn't confuse the agent.
+
+Only `ask` holds back a machine that may `run` commands. In the other modes such a machine could change the mode itself.
+
 ## Worth knowing
 
 - **Screen:** needs [Cua Driver](https://cua.ai/docs/cua-driver) on the machine whose screen you use. On a Mac it also needs Accessibility and Screen Recording, once.
@@ -119,7 +137,7 @@ folders = ["~/work"]
 - **Mac not found on the cable:** unplug it and plug it back in.
 - **Speed:** most charging cables only carry USB 2, which gives about 40 MB/s. A cable marked 5 Gbps or more lets both ports run as fast as they can.
 - **Network:** each machine listens on TCP port 4747 (4748 for admin) and refuses every caller whose key it does not know. Everything is encrypted with TLS 1.3. `listen` in `config.toml` limits it to one address, once you install again.
-- **Moved to another network:** machines find each other by name (`<computer name>.local`) and by the addresses they had when they were paired. If that fails, pair them again with the same `--as` and `--allow`.
+- **Moved to another network:** machines find each other by name (`<computer name>.local`) and by the addresses they had when they last connected. If that fails, connect them with the cable once, or pair them again with the same `--as` and `--allow`.
 - **Git Bash** rewrites arguments that start with `/`. Set `MSYS_NO_PATHCONV=1` there.
 
 ## Tested on
@@ -127,7 +145,7 @@ folders = ["~/work"]
 - Windows 11 and a MacBook Air (M4) with macOS 15.7, both ways, over a USB 2 cable and over Wi-Fi. The link came back by itself after a replug and after the Mac slept or restarted, and moved to Wi-Fi when the cable stopped working. Commands and copies also worked both ways on a USB-A to USB-C cable.
 - Not tried on a real machine: a PC that sleeps or restarts, Windows 10, Intel Macs, macOS 26 and faster cables.
 - GitHub also runs the automated tests on Windows, macOS (Apple silicon and Intel) and Linux for every change.
-- On Linux, `install` does not work yet: take `reach-linux-x86_64` from the [releases](https://github.com/Bug-Finderr/reach/releases) and keep `reach serve` running yourself.
+- On Linux, `install` and the questions do not work yet, so `ask` mode refuses everything it would ask about: take `reach-linux-x86_64` from the [releases](https://github.com/Bug-Finderr/reach/releases) and keep `reach serve` running yourself.
 
 `cargo test` pairs real instances on one machine and uses them from each other. It needs Python.
 

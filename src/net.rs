@@ -4,8 +4,8 @@
 use std::{
     collections::BTreeSet,
     fmt,
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -31,14 +31,17 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use crate::{config::hostname, wire::Stream};
 
 /// What a connection is for. The number changes when two versions could not understand each other.
-pub const REQUEST: &[u8] = b"reach/2";
+pub const REQUEST: &[u8] = b"reach/3";
 pub const PAIR: &[u8] = b"reach-pair/2";
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
-/// The other end of a cable (see `cable`).
-const CABLE: &str = if cfg!(windows) { "10.77.0.2" } else { "10.77.0.1" };
+/// The two ends of a cable (see `cable`).
+const PC: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+const MAC: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+/// This end, and the other one.
+const CABLE: (Ipv4Addr, Ipv4Addr) = if cfg!(windows) { (PC, MAC) } else { (MAC, PC) };
 const MAX_SILENCE: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub struct Id(pub [u8; 32]);
 
@@ -82,8 +85,25 @@ pub fn own_hosts(listen: Ipv4Addr) -> Result<Vec<String>> {
     if !listen.is_unspecified() {
         return Ok(vec![listen.to_string()]);
     }
-    let all = if_addrs::get_if_addrs()?.into_iter().map(|i| i.ip()).filter(|ip| ip.is_ipv4() && !ip.is_loopback());
-    Ok(all.map(|ip| ip.to_string()).chain([format!("{}.local", hostname())]).collect())
+    static NAME: LazyLock<String> = LazyLock::new(|| format!("{}.local", hostname()));
+    let all = if_addrs::get_if_addrs()?.into_iter().filter(|i| !i.is_loopback());
+    let all = all.map(|i| i.ip()).filter(IpAddr::is_ipv4);
+    Ok(all.map(|ip| ip.to_string()).chain([NAME.clone()]).collect())
+}
+
+/// The other end of a cable.
+pub fn cable() -> String {
+    CABLE.1.to_string()
+}
+
+/// Whether a new connection uses the cable. Other networks can have these addresses too.
+pub fn is_cable(at: SocketAddr) -> bool {
+    at.ip() == CABLE.1 && has_cable()
+}
+
+/// Whether a cable is plugged in, though the other end may not answer.
+pub fn has_cable() -> bool {
+    if_addrs::get_if_addrs().is_ok_and(|all| all.iter().any(|i| i.is_oper_up() && i.ip() == CABLE.0))
 }
 
 pub struct Me {
@@ -132,10 +152,10 @@ impl Me {
         let connector = TlsConnector::from(Arc::new(config));
 
         let mut tries = JoinSet::new();
-        for host in hosts.iter().map(String::as_str).chain([CABLE]).collect::<BTreeSet<_>>() {
-            let (connector, host) = (connector.clone(), host.to_owned());
+        for host in hosts.iter().cloned().collect::<BTreeSet<_>>() {
+            let connector = connector.clone();
             tries.spawn(async move {
-                let at = lookup_host((host, port)).await?.find(SocketAddr::is_ipv4).context("it has no address")?;
+                let at = lookup_host((&*host, port)).await?.find(SocketAddr::is_ipv4).context("it has no address")?;
                 let tcp = TcpStream::connect(at).await?;
                 tune(&tcp)?;
                 let tls = connector.connect(ServerName::try_from("reach")?, tcp).await;
