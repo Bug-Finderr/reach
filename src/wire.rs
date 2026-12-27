@@ -112,6 +112,7 @@ pub async fn answer<T: DeserializeOwned>(r: &mut Reader) -> Result<T> {
 /// Starts every connection.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Hello {
+    /// The upper half stands for this start of the caller.
     pub stream: u64,
     /// How much of the stream has arrived, or None for a new one.
     pub got: Option<u64>,
@@ -200,9 +201,32 @@ pub enum Request {
     Get {
         path: String,
     },
+    /// Takes one `send_tree` after the other, for a folder that is kept like the caller's folder `from`.
+    Sync {
+        path: String,
+        from: String,
+    },
+    /// Answers with what it found, as text.
+    Search {
+        path: String,
+        text: Option<String>,
+        name: Option<String>,
+    },
     Connect {
         host: String,
         port: u16,
+    },
+    /// Answers with a port on this machine, and again once something connected to it. After that it is like `Connect`.
+    /// The next one with the same `group` waits at the same port.
+    Listen {
+        port: u16,
+        /// Whether another port will not do.
+        exact: bool,
+        group: u64,
+    },
+    /// Something that was copied on the caller's machine (see `clipboard`). It is sent once this is allowed.
+    Clipboard {
+        size: Option<(u32, u32)>,
     },
     /// Lines of MCP to and from Cua Driver.
     Screen,
@@ -257,6 +281,8 @@ pub struct Copied {
     pub files: u64,
     pub bytes: u64,
     pub unchanged: u64,
+    #[serde(default)]
+    pub removed: u64,
     pub problems: Vec<String>,
 }
 
@@ -290,6 +316,10 @@ pub enum Local {
     Mode {
         mode: Option<Mode>,
     },
+    /// Changes it, if one is given.
+    Clipboard {
+        on: Option<bool>,
+    },
     Invite {
         groups: Vec<String>,
     },
@@ -314,6 +344,7 @@ pub enum Local {
 pub struct Status {
     pub name: String,
     pub mode: Mode,
+    pub clipboard: bool,
     pub machines: Vec<Machine>,
 }
 

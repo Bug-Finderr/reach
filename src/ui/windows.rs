@@ -19,7 +19,7 @@ use windows_sys::{
         System::RemoteDesktop::{WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSSendMessageW},
         UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, HRESULT},
+    core::{BOOL, HRESULT, w},
 };
 
 use crate::{
@@ -33,6 +33,10 @@ const NO: i32 = 103;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+fn check(result: BOOL) -> Result<()> {
+    if result == 0 { Err(std::io::Error::last_os_error().into()) } else { Ok(()) }
 }
 
 /// Windows cuts a word that is wider than the dialog, and the person must see all of what they allow.
@@ -62,7 +66,7 @@ pub fn ask(scope: Scope, question: &Question, open: &AtomicBool) -> Result<Optio
         return ask_from_service(question, open);
     }
     let asked = Asked { question, open, left: Cell::new(question.seconds), unanswered: Cell::new(false) };
-    let (name, title, text) = (wide("reach"), wide(&question.title), wide(&broken(&question.text(question.seconds))));
+    let (title, text) = (wide(&question.title), wide(&broken(&question.text(question.seconds))));
     let choices = [(YES, Some(question.yes)), (LONGER, question.longer), (NO, Some(question.no))];
     let labels: Vec<_> = choices.into_iter().filter_map(|(id, label)| Some((id, wide(label?)))).collect();
     let button = |(id, label): &(i32, Vec<u16>)| TASKDIALOG_BUTTON { nButtonID: *id, pszButtonText: label.as_ptr() };
@@ -70,7 +74,7 @@ pub fn ask(scope: Scope, question: &Question, open: &AtomicBool) -> Result<Optio
     let dialog = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER | TDF_NO_SET_FOREGROUND,
-        pszWindowTitle: name.as_ptr(),
+        pszWindowTitle: w!("reach"),
         Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: TD_INFORMATION_ICON },
         pszMainInstruction: title.as_ptr(),
         pszContent: text.as_ptr(),
@@ -104,6 +108,8 @@ unsafe extern "system" fn on_dialog(window: HWND, event: u32, passed: WPARAM, _:
         // On top, but like TDF_NO_SET_FOREGROUND without taking the keyboard: the next key must not answer it.
         TDN_CREATED => unsafe {
             SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // Windows hides the first window shown by a program that was started hidden, so that is not the dialog's own.
+            ShowWindow(window, SW_SHOWNOACTIVATE);
         },
         TDN_TIMER => {
             let left = asked.question.seconds.saturating_sub(passed as u32 / 1000);
@@ -123,9 +129,7 @@ unsafe extern "system" fn on_dialog(window: HWND, event: u32, passed: WPARAM, _:
 /// The person at the screen, or on it from afar.
 fn session() -> Result<u32> {
     let (mut all, mut count) = (null_mut(), 0);
-    if unsafe { WTSEnumerateSessionsW(null_mut(), 0, 1, &mut all, &mut count) } == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    check(unsafe { WTSEnumerateSessionsW(null_mut(), 0, 1, &mut all, &mut count) })?;
     let sessions = unsafe { std::slice::from_raw_parts(all, count as usize) };
     let active = sessions.iter().find(|s| s.State == WTSActive).map(|s| s.SessionId);
     unsafe { WTSFreeMemory(all.cast()) };
@@ -146,7 +150,7 @@ fn ask_from_service(question: &Question, open: &AtomicBool) -> Result<Option<Ans
     let bytes = |text: &[u16]| (text.len() - 1) as u32 * 2;
     let first = if question.otherwise { MB_DEFBUTTON1 } else { MB_DEFBUTTON2 };
     let style = MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | first;
-    let shown = unsafe {
+    check(unsafe {
         WTSSendMessageW(
             null_mut(),
             session,
@@ -159,10 +163,7 @@ fn ask_from_service(question: &Question, open: &AtomicBool) -> Result<Option<Ans
             &mut pressed,
             1,
         )
-    };
-    if shown == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    })?;
     Ok(match pressed {
         IDTIMEOUT => None,
         IDYES => Some(Answer::Yes),
@@ -181,32 +182,19 @@ unsafe extern "system" fn on_screen(_: HMONITOR, _: HDC, area: *mut RECT, all: L
 impl Light {
     pub fn new() -> Result<Light> {
         let (mut screens, mut windows): (Vec<RECT>, _) = (Vec::new(), Vec::new());
-        let name = wide("reach-glow");
-        let class = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), lpszClassName: name.as_ptr(), ..Default::default() };
+        let name = w!("reach-glow");
+        let class = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), lpszClassName: name, ..Default::default() };
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             RegisterClassW(&class);
             EnumDisplayMonitors(null_mut(), null(), Some(on_screen), (&raw mut screens) as LPARAM);
         }
-        for area in screens {
-            let (width, height) = (area.right - area.left, area.bottom - area.top);
+        for RECT { left, top, right, bottom } in screens {
+            let (width, height, none) = (right - left, bottom - top, null_mut());
             let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-            let (name, none) = (name.as_ptr(), null_mut());
             unsafe {
-                let window = CreateWindowExW(
-                    style,
-                    name,
-                    null(),
-                    WS_POPUP,
-                    area.left,
-                    area.top,
-                    width,
-                    height,
-                    none,
-                    none,
-                    none,
-                    null(),
-                );
+                let window =
+                    CreateWindowExW(style, name, null(), WS_POPUP, left, top, width, height, none, none, none, null());
                 if window.is_null() {
                     return Err(std::io::Error::last_os_error().into());
                 }
@@ -266,9 +254,6 @@ unsafe fn draw(window: HWND, width: i32, height: i32) -> Result<()> {
         }
         bits.cast::<u8>().copy_from_nonoverlapping(pixels.as_ptr(), pixels.len());
         SelectObject(canvas, bitmap);
-        if UpdateLayeredWindow(window, null_mut(), null(), &size, canvas, &from, 0, &blend(0.0), ULW_ALPHA) == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        check(UpdateLayeredWindow(window, null_mut(), null(), &size, canvas, &from, 0, &blend(0.0), ULW_ALPHA))
     }
-    Ok(())
 }

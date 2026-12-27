@@ -3,7 +3,7 @@
 
 use std::{
     collections::VecDeque,
-    future::{Future, pending},
+    future::pending,
     io,
     pin::Pin,
     sync::Mutex,
@@ -44,7 +44,6 @@ pub fn open(source: impl Source + 'static) -> Stream {
 }
 
 /// The program that uses a stream, as seen from the stream.
-#[derive(Clone)]
 pub struct Program(watch::Receiver<()>);
 
 impl Program {
@@ -102,8 +101,6 @@ struct State {
     passed_on: u64,
     their_end: bool,
     their_goodbye: bool,
-    /// Nothing more arrives.
-    over: bool,
 }
 
 impl State {
@@ -126,9 +123,9 @@ impl State {
 
     fn piece(&self, position: u64) -> Vec<u8> {
         let (first, second) = self.kept.as_slices();
-        let at = (position - self.start) as usize;
-        let rest = first.get(at..).filter(|rest| !rest.is_empty()).or(second.get(at.saturating_sub(first.len())..));
-        rest.map_or_else(Vec::new, |rest| rest[..rest.len().min(PIECE)].to_vec())
+        let at = ((position - self.start) as usize).min(self.kept.len());
+        let rest = if at < first.len() { &first[at..] } else { &second[at - first.len()..] };
+        rest[..rest.len().min(PIECE)].to_vec()
     }
 
     /// The other side has everything, and so has this one, unless nobody is left here to want it.
@@ -150,7 +147,7 @@ async fn carry(to: DuplexStream, from: DuplexStream, program: Program, source: i
     let line = Line::default();
     let talking = async {
         line.talk(from, program, source).await;
-        line.state.lock().unwrap().over = true;
+        line.state.lock().unwrap().their_end = true; // or it broke off: nothing more arrives
         line.arrived.notify_one();
     };
     // Apart: a program that does not read holds up neither what it sends, nor the news that the other side has left.
@@ -159,7 +156,6 @@ async fn carry(to: DuplexStream, from: DuplexStream, program: Program, source: i
 
 impl Line {
     async fn talk(&self, mut from: DuplexStream, mut program: Program, mut source: impl Source) {
-        let mut watched = program.clone();
         loop {
             let got = {
                 let state = self.state.lock().unwrap();
@@ -174,13 +170,13 @@ impl Line {
             }
             let sending = async {
                 // Not when it fails: the last words from the other side may still be on their way.
-                if self.send(&mut connection.w, &mut from, &mut watched, theirs).await.is_err() {
+                if self.send(&mut connection.w, &mut from, &mut program, theirs).await.is_err() {
                     pending::<()>().await;
                 }
             };
             tokio::select! {
                 () = sending => return,
-                done = self.receive(&mut connection.r) => if done.unwrap_or(false) { return },
+                _ = self.receive(&mut connection.r) => {}
                 () = source.better() => {}
             }
         }
@@ -190,7 +186,7 @@ impl Line {
         loop {
             let (piece, last) = {
                 let mut state = self.state.lock().unwrap();
-                (state.waiting.pop_front(), state.their_end || state.over)
+                (state.waiting.pop_front(), state.their_end)
             };
             match piece {
                 Some(piece) => {
@@ -233,10 +229,7 @@ impl Line {
             }
             let left = program.has_left();
             let (ended, room) = {
-                let mut state = self.state.lock().unwrap();
-                if state.ended && !end_sent {
-                    state.sent = state.start + state.kept.len() as u64 + 1;
-                }
+                let state = self.state.lock().unwrap();
                 (state.ended, left || state.kept.len() < KEEP)
             };
             if ended && !end_sent {
@@ -259,6 +252,7 @@ impl Line {
                     let mut state = self.state.lock().unwrap();
                     state.kept.extend(&buf[..read]);
                     state.ended = read == 0;
+                    state.sent += u64::from(state.ended);
                 }
                 () = self.news.notified() => {}
                 () = program.leaves(), if !left => {}
@@ -267,40 +261,33 @@ impl Line {
         }
     }
 
-    /// Returns whether the whole stream is done, and not only this connection.
-    async fn receive(&self, r: &mut Reader) -> Result<bool> {
-        // Of the data message at hand. Its bytes count as they come, so that even short connections get somewhere.
-        let mut rest = 0;
+    /// Fails when the connection ends or goes silent.
+    async fn receive(&self, r: &mut Reader) -> Result<()> {
         let mut buf = vec![0; PIECE];
         loop {
-            if rest > 0 {
-                let n = some(r, &mut buf[..rest.min(PIECE)]).await?;
-                if n == 0 {
-                    return Ok(false);
-                }
-                rest -= n;
-                let mut state = self.state.lock().unwrap();
-                state.got += n as u64;
-                if state.got - state.passed_on > 2 * KEEP as u64 {
-                    bail!("the other side sends more than it may");
-                }
-                state.waiting.push_back(buf[..n].to_vec());
-                self.arrived.notify_one();
-                continue;
-            }
             let mut head = [0; HEAD];
-            if !fill(r, &mut head).await? {
-                return Ok(self.state.lock().unwrap().complete());
-            }
-            let (kind, len) = read_head(head)?;
+            timeout(SILENCE, r.read_exact(&mut head)).await??;
+            let (kind, mut len) = read_head(head)?;
             if kind == Kind::Data {
-                rest = len;
+                // Its bytes count as they come, so that even short connections get somewhere.
+                while len > 0 {
+                    let n = timeout(SILENCE, r.read(&mut buf[..len.min(PIECE)])).await??;
+                    if n == 0 {
+                        bail!("the connection ended");
+                    }
+                    len -= n;
+                    let mut state = self.state.lock().unwrap();
+                    state.got += n as u64;
+                    if state.got - state.passed_on > 2 * KEEP as u64 {
+                        bail!("the other side sends more than it may");
+                    }
+                    state.waiting.push_back(buf[..n].to_vec());
+                    self.arrived.notify_one();
+                }
                 continue;
             }
             let mut data = vec![0; len];
-            if !fill(r, &mut data).await? {
-                return Ok(false);
-            }
+            timeout(SILENCE, r.read_exact(&mut data)).await??;
             match kind {
                 Kind::Got => {
                     let position = data.try_into().ok().context("damaged data")?;
@@ -321,28 +308,13 @@ impl Line {
     }
 }
 
-/// Returns 0 when the connection ended.
-async fn some(r: &mut Reader, buf: &mut [u8]) -> Result<usize> {
-    let read = timeout(SILENCE, r.read(buf)).await.context("the other side went silent")?;
-    Ok(read.unwrap_or(0))
-}
-
-/// Returns false when the connection ended.
-async fn fill(r: &mut Reader, buf: &mut [u8]) -> Result<bool> {
-    let mut at = 0;
-    while at < buf.len() {
-        match some(r, &mut buf[at..]).await? {
-            0 => return Ok(false),
-            n => at += n,
-        }
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc;
+    use tokio::{
+        io::{copy, split},
+        sync::mpsc,
+    };
 
     /// Connections that both sides get at once. Like a real caller, one gives up when the other side is done.
     struct Breaking(mpsc::Receiver<(Stream, mpsc::Sender<u64>, mpsc::Receiver<u64>)>);
@@ -364,19 +336,16 @@ mod tests {
         let ((to_a, a), (to_b, b)) = (mpsc::channel(1), mpsc::channel(1));
         tokio::spawn(async move {
             loop {
-                let ((near, cut_near), (far, cut_far)) = (tokio::io::duplex(99_999), tokio::io::duplex(99_999));
+                let ((near, cut_near), (far, cut_far)) = (duplex(99_999), duplex(99_999));
                 let ((tell_b, hear_a), (tell_a, hear_b)) = (mpsc::channel(1), mpsc::channel(1));
                 if to_a.send((Stream::new(near), tell_b, hear_b)).await.is_err()
                     || to_b.send((Stream::new(far), tell_a, hear_a)).await.is_err()
                 {
                     return;
                 }
-                let ((near_r, mut near_w), (far_r, mut far_w)) =
-                    (tokio::io::split(cut_near), tokio::io::split(cut_far));
+                let ((near_r, mut near_w), (far_r, mut far_w)) = (split(cut_near), split(cut_far));
                 let (mut near_r, mut far_r) = (near_r.take(limit), far_r.take(limit));
-                let there = async { tokio::io::copy(&mut near_r, &mut far_w).await };
-                let back = async { tokio::io::copy(&mut far_r, &mut near_w).await };
-                tokio::select! { _ = there => {}, _ = back => {} }
+                tokio::select! { _ = copy(&mut near_r, &mut far_w) => {}, _ = copy(&mut far_r, &mut near_w) => {} }
             }
         });
         (open(Breaking(a)), open(Breaking(b)))
@@ -406,25 +375,20 @@ mod tests {
     #[tokio::test]
     async fn one_side_may_read_only_after_it_has_sent_everything() {
         for limit in [u64::MAX, 3_000_001] {
-            let (a, mut b) = joined(limit);
+            let (mut a, mut b) = joined(limit);
             let data = vec![7; 20_000_000];
-            let (mut r, mut w, sent) = (a.r, a.w, data.clone());
-            tokio::spawn(async move {
-                w.write_all(&sent).await.unwrap();
-                w.shutdown().await.unwrap();
-            });
-            let answer = tokio::spawn(async move {
-                let mut all = Vec::new();
-                r.read_to_end(&mut all).await.map(|_| all)
-            });
+            let (mut there, mut back) = (Vec::new(), Vec::new());
+            let sending = async {
+                a.w.write_all(&data).await.unwrap();
+                a.w.shutdown().await.unwrap();
+            };
             let late = async {
                 b.w.write_all(&data).await.unwrap();
                 b.w.shutdown().await.unwrap();
-                let mut all = Vec::new();
-                b.r.read_to_end(&mut all).await.unwrap();
-                (all, answer.await.unwrap().unwrap())
+                b.r.read_to_end(&mut there).await.unwrap();
             };
-            let (there, back) = timeout(Duration::from_secs(20), late).await.expect("it stopped");
+            let all = async { tokio::join!(sending, late, a.r.read_to_end(&mut back)) };
+            timeout(Duration::from_secs(20), all).await.expect("it stopped").2.unwrap();
             assert!(there == data && back == data, "{} and {} at {limit}", there.len(), back.len());
         }
     }

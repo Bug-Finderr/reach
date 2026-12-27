@@ -5,27 +5,35 @@ use std::{
     fs,
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    pin::pin,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::BASE32_NOPAD_NOCASE as BASE32;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc},
+    task::JoinSet,
     time::{sleep, timeout},
 };
 
 use crate::{
+    clipboard::{self, Copied},
     config::{Config, Peer, Right, Scope, write_private},
     files,
     line::{self, Program},
-    net::{self, ANSWER_TIMEOUT, Id, Me, cable, has_cable, is_cable, own_hosts},
+    net::{self, ANSWER_TIMEOUT, Id, Me, cable, has_cable, is_cable, listen_here, own_hosts},
     person::Person,
-    run::{self, Jobs},
+    run::{self, Jobs, Stop},
     screen,
+    search::search,
     wire::{
         Command, Found, Hello, Info, Kind, Local, Machine, Pair, Paired, Reader, Request, Run, Status, Stream, Welcome,
         Writer, answer, recv, recv_json, reply, send, send_json,
@@ -35,7 +43,7 @@ use crate::{
 const INVITE_LIFE: Duration = Duration::from_secs(600);
 /// How long work waits for the other machine to come back, on both sides.
 const PATIENCE: Duration = Duration::from_secs(600);
-const SECOND: Duration = Duration::from_secs(1);
+pub const SECOND: Duration = Duration::from_secs(1);
 /// In the folder with the config: where each machine was last.
 const ADDRESSES: &str = "addresses.json";
 
@@ -50,6 +58,8 @@ struct Invite {
 
 pub struct Node {
     scope: Scope,
+    /// Another number after each start.
+    start: u32,
     me: Me,
     port: u16,
     listen: Ipv4Addr,
@@ -63,6 +73,10 @@ pub struct Node {
     /// Held while the config is read, changed and written.
     config: Mutex<()>,
     jobs: Jobs,
+    /// Ports that other machines listen on here, each for as long as one of its streams is open.
+    listeners: Mutex<HashMap<(Id, u64), Weak<TcpListener>>>,
+    /// What `sync` brought here, by the folder there and the one here, to remove it once it is gone there.
+    mirrored: Mutex<HashMap<(Id, String, PathBuf), files::Known>>,
 }
 
 impl Node {
@@ -83,6 +97,7 @@ impl Node {
         let addresses = fs::read(scope.dir()?.join(ADDRESSES)).ok();
         let node = Arc::new(Node {
             scope,
+            start: u32::from_le_bytes(net::random()?),
             me,
             port: config.port,
             listen: config.listen,
@@ -93,8 +108,13 @@ impl Node {
             invites: Mutex::default(),
             config: Mutex::default(),
             jobs: Jobs::default(),
+            listeners: Default::default(),
+            mirrored: Mutex::default(),
         });
         tokio::spawn(node.clone().accept(listener));
+        if scope == Scope::User {
+            tokio::spawn(node.clone().share_clipboard());
+        }
         Ok(node)
     }
 
@@ -115,18 +135,24 @@ impl Node {
         }
         let hello: Hello = timeout(ANSWER_TIMEOUT, recv_json(&mut connection.r)).await??;
         let mut changes = self.changed.subscribe();
-        if self.scope.load()?.peer(id).is_none() {
-            return reply::<(), _>(&mut connection.w, Err(STRANGER)).await;
-        }
+        let config = self.scope.load()?;
+        let Some((name, peer)) = config.peer(id) else {
+            return reply::<(), _>(&mut connection.w, Err("this machine does not know you: pair first")).await;
+        };
         self.learn(id, hello.hosts);
         let key = (id, hello.stream);
         let Some(got) = hello.got else {
             let (to, connections) = mpsc::channel(1);
-            self.streams.lock().unwrap().insert(key, to);
+            {
+                let mut streams = self.streams.lock().unwrap();
+                // Nobody comes back for those from before the caller started again.
+                streams.retain(|(from, stream), _| *from != id || stream >> 32 == hello.stream >> 32);
+                streams.insert(key, to);
+            }
             let answering = Answering { node: self.clone(), key, connections, next: Some((connection, 0)) };
             let mut stream = line::open(answering);
             tokio::select! {
-                served = self.serve(id, &mut stream) => return served,
+                served = self.serve(&config, name, peer, &mut stream) => return served,
                 () = changed(&mut changes, id) => return Ok(()),
             }
         };
@@ -183,12 +209,11 @@ impl Node {
         };
         let failed = || format!("cannot connect to {name}");
         let (mut connection, at) = self.dial(peer).await.with_context(failed)?;
-        let id = peer.id;
         let mut calling = Calling {
             node: self.clone(),
             machine: name.into(),
             peer: peer.clone(),
-            stream: u64::from_le_bytes(net::random()?),
+            stream: u64::from(self.start) << 32 | u64::from(u32::from_le_bytes(net::random()?)),
             copy,
             at,
             on_cable: is_cable(at),
@@ -198,7 +223,7 @@ impl Node {
         };
         calling.greet(&mut connection, None).await.flatten().with_context(failed)?;
         calling.first = Some((connection, 0));
-        Ok((line::open(calling), id, at))
+        Ok((line::open(calling), peer.id, at))
     }
 
     /// The code holds this machine's key, so nobody in between can pose as it, and a secret that works once.
@@ -266,9 +291,8 @@ impl Node {
         Ok((name, paired.groups))
     }
 
-    async fn serve(&self, id: Id, stream: &mut Stream) -> Result<()> {
-        let config = self.scope.load()?;
-        let (name, peer) = config.peer(id).context(STRANGER)?;
+    async fn serve(&self, config: &Config, name: &str, peer: &Peer, stream: &mut Stream) -> Result<()> {
+        let id = peer.id;
         let request: Request = timeout(ANSWER_TIMEOUT, recv_json(&mut stream.r)).await??;
         let access = config.access(self.scope, peer);
         self.scope.log(&format!("{name}  {}", describe(&request)));
@@ -277,38 +301,39 @@ impl Node {
         let allowed = match &request {
             Request::Run(_) | Request::Terminal { .. } | Request::Start(_) => access.check(Right::Run),
             Request::Jobs | Request::Output { .. } | Request::Kill { .. } => access.check(Right::Run),
-            Request::Connect { .. } => access.check(Right::Forward),
+            Request::Connect { .. } | Request::Listen { .. } => access.check(Right::Forward),
+            Request::Clipboard { .. } if !config.clipboard => Err(anyhow!("this machine does not share its clipboard")),
+            Request::Clipboard { .. } => access.check(Right::Control),
             Request::Screen => access.check(Right::Screen).or_else(|_| access.check(Right::Control)),
             Request::Info => Ok(()),
             // `access.path` checks these.
-            Request::List { .. } | Request::Read { .. } | Request::Get { .. } => Ok(()),
+            Request::List { .. } | Request::Read { .. } | Request::Get { .. } | Request::Search { .. } => Ok(()),
             // Also here, so that nobody is asked about something that is refused anyway.
-            Request::Write { path, .. } | Request::Put { path, .. } => access.path(Right::Write, path).map(drop),
+            Request::Write { path, .. } | Request::Put { path, .. } | Request::Sync { path, .. } => {
+                access.path(Right::Write, path).map(drop)
+            }
             Request::Edit { path, .. } => {
                 access.path(Right::Read, path).and_then(|_| access.path(Right::Write, path)).map(drop)
             }
         };
         let data = match &request {
-            Request::Write { .. } if allowed.is_ok() => files::recv_data(r).await,
+            Request::Write { .. } if allowed.is_ok() => files::recv_data(r, files::MAX_TEXT).await,
             _ => Ok(Vec::new()),
         };
-        let allowed = match &request {
-            Request::Run(_)
-            | Request::Terminal { .. }
-            | Request::Start(_)
-            | Request::Connect { .. }
-            | Request::Write { .. }
-            | Request::Edit { .. }
-            | Request::Put { .. }
-                if allowed.is_ok() =>
-            {
-                let what = describe(&request);
-                tokio::select! {
-                    allowed = self.person.allows_change(id, name, &what) => allowed,
-                    _ = recv(r) => bail!("the caller went away"),
-                }
-            }
-            _ => allowed,
+        // The next connection to a port that is open already.
+        let open = match &request {
+            Request::Listen { group, .. } => self.listeners.lock().unwrap().get(&(id, *group)).and_then(Weak::upgrade),
+            _ => None,
+        };
+        let changes = match &request {
+            Request::Run(_) | Request::Terminal { .. } | Request::Start(_) | Request::Connect { .. } => true,
+            Request::Write { .. } | Request::Edit { .. } | Request::Put { .. } | Request::Sync { .. } => true,
+            Request::Listen { .. } => open.is_none(),
+            _ => false,
+        };
+        let allowed = match allowed {
+            Ok(()) if changes => while_awaited(r, self.person.allows_change(id, name, &describe(&request))).await?,
+            allowed => allowed,
         };
         if allowed.is_err() {
             return reply(w, allowed).await;
@@ -321,12 +346,37 @@ impl Node {
                 screen::serve(access.check(Right::Control).is_ok(), &self.person, (id, name), stream).await
             }
             Request::Connect { host, port } => connect(&host, port, stream).await,
+            Request::Listen { port, exact, group } => {
+                let listener = match open {
+                    Some(listener) => Ok(listener),
+                    None => self.listen(id, port, exact, group).await,
+                };
+                reply(w, listener.as_ref().map(|l| l.local_addr().map_or(port, |at| at.port()))).await?;
+                // Held until the end: the caller asks for the next connection before it uses this one.
+                let listener = listener?;
+                let (tcp, _) = while_awaited(r, listener.accept()).await??;
+                reply(w, anyhow::Ok(())).await?;
+                pipe_tcp(tcp, stream).await
+            }
+            Request::Clipboard { size } => {
+                reply(w, anyhow::Ok(())).await?;
+                let data = files::recv_data(r, clipboard::MAX).await;
+                reply(w, blocking(move || clipboard::write(&Copied { size, data: data? })).await).await
+            }
+            Request::Search { path, text, name } => {
+                let path = access.path(Right::Read, &path);
+                let awaited = Arc::new(AtomicBool::new(true));
+                let _stop = Stop(Some(|| awaited.store(false, Ordering::Relaxed)));
+                let still = awaited.clone();
+                let searching = blocking(move || search(&path?, text.as_deref(), name.as_deref(), &still));
+                reply(w, while_awaited(r, searching).await?).await
+            }
             Request::Start(run) => reply(w, self.jobs.start(id, run)).await,
             Request::Jobs => reply(w, anyhow::Ok(self.jobs.list(id))).await,
-            Request::Output { job, from, wait_ms } => tokio::select! {
-                output = self.jobs.output(id, job, from, Duration::from_millis(wait_ms)) => reply(w, output).await,
-                _ = recv(r) => bail!("the caller went away"),
-            },
+            Request::Output { job, from, wait_ms } => {
+                let output = self.jobs.output(id, job, from, Duration::from_millis(wait_ms));
+                reply(w, while_awaited(r, output).await?).await
+            }
             Request::Kill { job } => reply(w, self.jobs.kill(id, job)).await,
             Request::List { path } => {
                 let path = access.path(Right::Read, &path);
@@ -348,14 +398,64 @@ impl Node {
             }
             Request::Put { path, name } => {
                 let as_folder = path.ends_with(['/', '\\']);
+                let path = access.path(Right::Write, &path).and_then(|path| files::place(path, as_folder, &name));
+                reply(w, path.as_ref().map(drop)).await?;
+                files::recv_tree(path?, None, access.everywhere(Right::Write), r, w).await.map(drop)
+            }
+            Request::Sync { path, from } => {
                 let path = access.path(Right::Write, &path);
                 reply(w, path.as_ref().map(drop)).await?;
-                files::recv_tree(path?, as_folder, &name, access.everywhere(Right::Write), r, w).await.map(drop)
+                let (path, links) = (path?, access.everywhere(Right::Write));
+                let known = self.mirrored.lock().unwrap().entry((id, from, path.clone())).or_default().clone();
+                loop {
+                    files::recv_tree(path.clone(), Some(known.clone()), links, r, w).await?;
+                }
             }
             Request::Get { path } => {
                 let path = access.path(Right::Read, &path);
                 reply(w, path.as_ref().map(drop)).await?;
-                files::send_tree(path?, r, w).await.map(drop)
+                files::send_tree(path?, true, r, w).await.map(drop)
+            }
+        }
+    }
+
+    async fn listen(&self, id: Id, port: u16, exact: bool, group: u64) -> Result<Arc<TcpListener>> {
+        let listener = Arc::new(listen_here(port, exact).await?);
+        let mut all = self.listeners.lock().unwrap();
+        all.retain(|_, listener| listener.strong_count() > 0);
+        all.insert((id, group), Arc::downgrade(&listener));
+        Ok(listener)
+    }
+
+    /// Passes on what is copied here to the machines that may use this one anyway. They take it if they share theirs.
+    async fn share_clipboard(self: Arc<Self>) {
+        let (mut seen, mut sending) = (clipboard::changes(), JoinSet::new());
+        loop {
+            sleep(SECOND / 2).await;
+            let now = clipboard::changes();
+            if now == seen {
+                continue;
+            }
+            let Ok(config) = self.scope.load() else { continue };
+            let read = if config.clipboard { blocking(clipboard::read).await } else { Ok(None) };
+            let Ok(copied) = read else { continue }; // it is tried again
+            seen = now;
+            // Otherwise it could be a password that was copied after the check for one.
+            let Some(copied) = copied.filter(|_| clipboard::changes() == now) else { continue };
+            let copied = Arc::new(copied);
+            // Only the newest counts.
+            sending.shutdown().await;
+            for (name, peer) in &config.peers {
+                if config.access(self.scope, peer).check(Right::Control).is_ok() {
+                    let (node, name, copied) = (self.clone(), name.clone(), copied.clone());
+                    sending.spawn(async move {
+                        let (mut stream, ..) = node.open(&name, None).await?;
+                        send_json(&mut stream.w, &Request::Clipboard { size: copied.size }).await?;
+                        answer::<()>(&mut stream.r).await?;
+                        files::send_data(&mut stream.w, &copied.data).await?;
+                        answer::<()>(&mut stream.r).await
+                    });
+                }
             }
         }
     }
@@ -394,6 +494,15 @@ impl Node {
             Local::Mode { mode } => {
                 let set = |mode| self.change(|c| Ok(std::mem::replace(&mut c.mode, mode))).map(|_| mode);
                 reply(w, mode.map_or_else(|| Ok(self.scope.load()?.mode), set)).await
+            }
+            Local::Clipboard { on } => {
+                let set = |on: bool| {
+                    if self.scope == Scope::System || cfg!(not(any(windows, target_os = "macos"))) {
+                        bail!("only a person's own instance on Windows or a Mac has a clipboard to share");
+                    }
+                    self.change(|c| Ok(std::mem::replace(&mut c.clipboard, on))).map(|_| on)
+                };
+                reply(w, on.map_or_else(|| Ok(self.scope.load()?.clipboard), set)).await
             }
             Local::Status => reply(w, self.status().await).await,
             Local::Invite { groups } => reply(w, self.invite(groups)).await,
@@ -442,7 +551,7 @@ impl Node {
         for machine in asked {
             machines.push(machine.await?);
         }
-        Ok(Status { name: config.name, mode: config.mode, machines })
+        Ok(Status { name: config.name, mode: config.mode, clipboard: config.clipboard, machines })
     }
 
     async fn find(self: &Arc<Self>, name: &str) -> Result<Found> {
@@ -485,18 +594,14 @@ impl Calling {
         }))
     }
 
-    /// Asks first when a copy would leave the cable. After that, the connection at hand is too old to use.
-    async fn may_use(&mut self, at: SocketAddr, program: &mut Program) -> bool {
-        let Some(what) = &self.copy else { return true };
-        if is_cable(at) || !self.on_cable || self.network == Some(true) {
-            return true;
-        }
+    /// Asks whether a copy may leave the cable, unless the cable comes back first.
+    async fn ask(&mut self, program: &mut Program) {
+        let what = self.copy.as_deref().unwrap_or_default();
         tokio::select! {
             yes = self.node.person.allows_network(self.peer.id, &self.machine, what) => self.network = Some(yes),
             found = self.node.find_on_cable(&self.peer) => self.better = Some(found),
             () = program.leaves() => {}
         }
-        false
     }
 }
 
@@ -520,8 +625,9 @@ impl line::Source for Calling {
                 None => self.node.dial(&self.peer).await.ok(),
             };
             if let Some((mut connection, at)) = found {
-                if !self.may_use(at, program).await {
-                    continue;
+                if asks && !is_cable(at) {
+                    self.ask(program).await;
+                    continue; // by now, the connection at hand is too old to use
                 }
                 match self.greet(&mut connection, Some(got)).await {
                     Ok(Ok(theirs)) => {
@@ -587,8 +693,6 @@ impl Drop for Answering {
     }
 }
 
-const STRANGER: &str = "this machine does not know you: pair first";
-
 fn unknown(machine: &str) -> String {
     format!("no machine called `{machine}`")
 }
@@ -600,6 +704,14 @@ async fn changed(changes: &mut broadcast::Receiver<Id>, id: Id) {
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(work).await?
+}
+
+/// Works for a caller that sends nothing more, and stops when it goes away.
+async fn while_awaited<T>(r: &mut Reader, work: impl Future<Output = T>) -> Result<T> {
+    tokio::select! {
+        done = work => Ok(done),
+        _ = recv(r) => bail!("the caller went away"),
+    }
 }
 
 /// Takes as long for a wrong secret as for the right one.
@@ -651,8 +763,19 @@ pub async fn pipe_tcp(tcp: TcpStream, Stream { r, w }: &mut Stream) -> Result<()
             }
         }
     };
-    tokio::try_join!(up, down)?;
-    Ok(())
+    let mut up = pin!(up);
+    {
+        let mut down = pin!(down);
+        tokio::select! {
+            sent = &mut up => {
+                sent?;
+                return down.await;
+            }
+            received = &mut down => received?,
+        }
+    }
+    // A program that keeps its side open must not hide that the other machine left.
+    while_awaited(r, up).await?
 }
 
 /// The request in one line for the log and the person, without the content of files.
@@ -676,6 +799,13 @@ fn describe(request: &Request) -> String {
         Request::Connect { host, port } => format!("connect to {host}:{port}"),
         Request::Read { path, .. } => format!("read {path}"),
         Request::List { path } => format!("list {path}"),
+        Request::Sync { path, .. } => format!("keep {path} like a folder of its own, and remove there what it removes"),
+        Request::Search { path, text, name } => {
+            let what: Vec<_> = [text, name].into_iter().flatten().map(String::as_str).collect();
+            format!("search {path} for {}", what.join(" in "))
+        }
+        Request::Listen { port, .. } => format!("listen on port {port} here, and answer from its side"),
+        Request::Clipboard { .. } => "put what it copied on the clipboard".into(),
         other => format!("{other:?}").to_lowercase(),
     };
     // Nothing may hide what it does: not a new line, a gap, a character that turns the text around, or length.

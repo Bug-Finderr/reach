@@ -65,7 +65,8 @@ fn check(line: &[u8], control: bool) -> Result<Value, Value> {
             SAVING.iter().find(|a| !params["arguments"][*a].is_null()).copied()
         }
         Some("tools/call") => Some(tool),
-        _ => Some("this message"),
+        // With `control` too: Cua also takes a list as a call, and the person would not be asked about it.
+        _ => return Err(refusal(&message, "reach does not pass this message on")),
     };
     match needs_control {
         Some(what) if !control => {
@@ -243,6 +244,7 @@ mod tests {
         for line in [&click, &save, &format!("[{look}]"), "not json"] {
             assert!(check(line.as_bytes(), false).is_err(), "{line}");
         }
+        assert!(check(br#"["2.0",1,"tools/call",{"name":"click"}]"#, true).is_err());
         // Cua could act on the first of two names, though the check goes by the last.
         let twice = look.replace(r#""name""#, r#""name":"click","name""#);
         assert!(!check(twice.as_bytes(), false).unwrap().to_string().contains("click"));

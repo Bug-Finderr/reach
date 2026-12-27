@@ -10,21 +10,13 @@ pub use os::ask;
 /// Glows until the standard input ends.
 #[cfg(any(windows, target_os = "macos"))]
 pub fn glow() -> anyhow::Result<()> {
-    use std::{
-        io::Read,
-        sync::atomic::{AtomicBool, Ordering},
-        time::Instant,
-    };
+    use std::{io::Read, time::Instant};
     const FADE: f32 = 0.4;
-    static ENDED: AtomicBool = AtomicBool::new(false);
-    std::thread::spawn(|| {
-        let _ = std::io::stdin().lock().read_to_end(&mut Vec::new());
-        ENDED.store(true, Ordering::Relaxed);
-    });
+    let input = std::thread::spawn(|| std::io::stdin().lock().read_to_end(&mut Vec::new()));
     let light = os::Light::new()?;
     let (began, mut ended) = (Instant::now(), None);
     loop {
-        if ENDED.load(Ordering::Relaxed) {
+        if input.is_finished() {
             ended.get_or_insert_with(Instant::now);
         }
         let left = ended.map_or(1.0, |at| 1.0 - at.elapsed().as_secs_f32() / FADE);

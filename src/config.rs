@@ -36,7 +36,7 @@ pub enum Right {
     Forward,
 }
 
-/// When the person at this machine is asked first (see `ask`).
+/// When the person at this machine is asked first (see `person`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -47,6 +47,12 @@ pub enum Mode {
     Ask,
     /// Never
     Bypass,
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&format!("{self:?}").to_lowercase())
+    }
 }
 
 impl fmt::Display for Right {
@@ -86,6 +92,10 @@ pub struct Config {
     pub cable: bool,
     #[serde(default)]
     pub mode: Mode,
+    /// Whether what is copied here can be pasted on the machines that may `control` this one, and the other way round.
+    /// They have to share theirs too.
+    #[serde(default)]
+    pub clipboard: bool,
     #[serde(default)]
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
@@ -238,7 +248,7 @@ impl Scope {
                 let name = clean_name(&hostname()) + suffix;
                 let (groups, peers) = (BTreeMap::new(), BTreeMap::new());
                 let (listen, mode) = (every_address(), Mode::default());
-                let config = Config { name, port, listen, cable: true, mode, groups, peers };
+                let config = Config { name, port, listen, cable: true, mode, clipboard: false, groups, peers };
                 self.save(&config)?;
                 Ok(config)
             }
