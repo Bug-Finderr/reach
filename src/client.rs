@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{Scope, expand},
+    config::{Right, Scope, expand},
     files,
     local::{self, open},
     net::{self, listen_here},
@@ -81,7 +81,9 @@ pub async fn copy(scope: Scope, from: &str, to: &str) -> Result<Copied> {
 pub type Forward = (u16, JoinHandle<Result<()>>);
 
 pub async fn forward(scope: Scope, machine: String, host: String, port: u16, local: Option<u16>) -> Result<Forward> {
-    ask::<Info>(scope, &machine, &Request::Info).await?;
+    if !ask::<Info>(scope, &machine, &Request::Info).await?.can.contains(&Right::Forward) {
+        bail!("not allowed: {machine} has not given you `forward`");
+    }
     let listener = listen_here(local.unwrap_or(port), local.is_some()).await?;
     let at = listener.local_addr()?.port();
     let task = tokio::spawn(async move {

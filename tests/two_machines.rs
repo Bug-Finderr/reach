@@ -257,8 +257,11 @@ fn work_goes_on_when_the_connection_breaks() {
 fn a_restart_leaves_nothing_in_the_way() {
     let (mut alpha, mut beta) = pair();
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let served = server.local_addr().unwrap().port();
+    std::thread::spawn(move || server.incoming().for_each(drop));
     let offer = |alpha: &Machine| {
-        let args = ["forward", "beta", &format!("{port}:1"), "--reverse"];
+        let args = ["forward", "beta", &format!("{port}:{served}"), "--reverse"];
         let mut offer = reach(&alpha.dir, &args).stdout(Stdio::piped()).spawn().unwrap();
         let mut said = String::new();
         BufReader::new(offer.stdout.take().unwrap()).read_line(&mut said).unwrap();
@@ -267,6 +270,9 @@ fn a_restart_leaves_nothing_in_the_way() {
     };
     let mut old = [offer(&alpha), reach(&alpha.dir, &["run", "beta", &beat(&beta, "beat")]).spawn().unwrap()];
     wait_until("it runs", || Path::new(&beta.path("beat")).exists());
+    // The answer is over, but this program keeps its side open.
+    let mut kept = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    assert_eq!(kept.read(&mut [0]).unwrap(), 0);
     alpha.restart();
     wait_until_silent(&beta, "beat");
     let mut again = offer(&alpha);

@@ -6,6 +6,7 @@ use std::{
     io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
+    pin::pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -762,8 +763,19 @@ pub async fn pipe_tcp(tcp: TcpStream, Stream { r, w }: &mut Stream) -> Result<()
             }
         }
     };
-    tokio::try_join!(up, down)?;
-    Ok(())
+    let mut up = pin!(up);
+    {
+        let mut down = pin!(down);
+        tokio::select! {
+            sent = &mut up => {
+                sent?;
+                return down.await;
+            }
+            received = &mut down => received?,
+        }
+    }
+    // A program that keeps its side open must not hide that the other machine left.
+    while_awaited(r, up).await?
 }
 
 /// The request in one line for the log and the person, without the content of files.

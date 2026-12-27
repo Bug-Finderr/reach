@@ -138,16 +138,14 @@ fn main() {
     let cli = Cli::parse();
     let scope = if cli.system { Scope::System } else { Scope::User };
     let runtime = tokio::runtime::Runtime::new().expect("cannot start");
-    match runtime.block_on(act(scope, cli.action)) {
-        // Leaves at once, even if a thread still waits for keyboard input.
-        Ok(code) => std::process::exit(code),
-        Err(e) => {
-            eprintln!("reach: {e:#}");
-            // A stopped copy still has to remove its unfinished files.
-            runtime.shutdown_timeout(5 * node::SECOND);
-            std::process::exit(1);
-        }
-    }
+    let code = runtime.block_on(act(scope, cli.action)).unwrap_or_else(|e| {
+        eprintln!("reach: {e:#}");
+        1
+    });
+    // A stopped copy still has to remove its unfinished files.
+    runtime.shutdown_timeout(5 * node::SECOND);
+    // Leaves at once, even if a thread still waits for keyboard input.
+    std::process::exit(code)
 }
 
 async fn act(scope: Scope, action: Action) -> Result<i32> {
