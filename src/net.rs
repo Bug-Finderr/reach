@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeSet,
     fmt,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -86,8 +86,7 @@ pub fn own_hosts(listen: Ipv4Addr) -> Result<Vec<String>> {
         return Ok(vec![listen.to_string()]);
     }
     static NAME: LazyLock<String> = LazyLock::new(|| format!("{}.local", hostname()));
-    let all = if_addrs::get_if_addrs()?.into_iter().filter(|i| !i.is_loopback());
-    let all = all.map(|i| i.ip()).filter(IpAddr::is_ipv4);
+    let all = if_addrs::get_if_addrs()?.into_iter().map(|i| i.ip()).filter(|ip| ip.is_ipv4() && !ip.is_loopback());
     Ok(all.map(|ip| ip.to_string()).chain([NAME.clone()]).collect())
 }
 
@@ -166,7 +165,7 @@ impl Me {
         for host in hosts.iter().cloned().collect::<BTreeSet<_>>() {
             let connector = connector.clone();
             tries.spawn(async move {
-                let at = lookup_host((&*host, port)).await?.find(SocketAddr::is_ipv4).context("it has no address")?;
+                let at = lookup_host((host, port)).await?.find(SocketAddr::is_ipv4).context("it has no address")?;
                 let tcp = TcpStream::connect(at).await?;
                 tune(&tcp)?;
                 let tls = connector.connect(ServerName::try_from("reach")?, tcp).await;

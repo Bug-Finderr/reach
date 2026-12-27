@@ -2,7 +2,7 @@
 
 use std::{fmt::Write, path::PathBuf};
 
-use anyhow::{Error, Result, bail};
+use anyhow::{Result, bail};
 use notify::{RecursiveMode, Watcher};
 use same_file::Handle;
 use serde::de::DeserializeOwned;
@@ -70,17 +70,20 @@ pub async fn copy(scope: Scope, from: &str, to: &str) -> Result<Copied> {
             let place = files::place(here(to)?, to.ends_with(['/', '\\']), &name)?;
             let mut stream = open(scope, machine, &Request::Get { path: path.into() }).await?;
             answer::<()>(&mut stream.r).await?;
-            files::recv_tree(place, true, &mut stream.r, &mut stream.w).await
+            files::recv_tree(place, None, true, &mut stream.r, &mut stream.w).await
         }
         (Some(_), Some(_)) => bail!("one side must be on this machine"),
         (None, None) => bail!("one side must be on another machine, like `mac:~/Downloads`"),
     }
 }
 
-pub async fn forward(scope: Scope, machine: String, host: String, port: u16, local: Option<u16>) -> Result<u16> {
+/// A port that was opened, and what runs behind it, which ends only when something went wrong.
+pub type Forward = (u16, JoinHandle<Result<()>>);
+
+pub async fn forward(scope: Scope, machine: String, host: String, port: u16, local: Option<u16>) -> Result<Forward> {
     let listener = listen_here(local.unwrap_or(port), local.is_some()).await?;
     let at = listener.local_addr()?.port();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 sleep(Duration::from_millis(100)).await;
@@ -99,17 +102,11 @@ pub async fn forward(scope: Scope, machine: String, host: String, port: u16, loc
             });
         }
     });
-    Ok(at)
+    Ok((at, task))
 }
 
-/// Like `forward`, but the port opens there and leads here, until the task ends with what went wrong.
-pub async fn offer(
-    scope: Scope,
-    machine: String,
-    host: String,
-    port: u16,
-    there: Option<u16>,
-) -> Result<(u16, JoinHandle<Error>)> {
+/// Like `forward`, but the port opens there and leads here.
+pub async fn offer(scope: Scope, machine: String, host: String, port: u16, there: Option<u16>) -> Result<Forward> {
     let group = u64::from_le_bytes(net::random()?);
     let listen = async move |port, exact| {
         let mut stream = open(scope, &machine, &Request::Listen { port, exact, group }).await?;
@@ -120,14 +117,9 @@ pub async fn offer(
     let task = tokio::spawn(async move {
         loop {
             // The next connection is waited for before this one is used: with none open, the port would close.
-            let next = match answer::<()>(&mut waiting.r).await {
-                Ok(()) => listen(at, true).await,
-                Err(e) => Err(e),
-            };
-            let mut stream = match next {
-                Ok((next, _)) => std::mem::replace(&mut waiting, next),
-                Err(e) => return e,
-            };
+            answer::<()>(&mut waiting.r).await?;
+            let (next, _) = listen(at, true).await?;
+            let mut stream = std::mem::replace(&mut waiting, next);
             let host = host.clone();
             tokio::spawn(async move {
                 match TcpStream::connect((&*host, port)).await {
@@ -199,27 +191,23 @@ impl Mirror {
             let began = Instant::now();
             let copied = self.update().await?;
             // A file can be in use for a moment.
-            let again = (!copied.problems.is_empty()).then(|| (began.elapsed() * 10).max(5 * SECOND));
+            let again = (!copied.problems.is_empty()).then(|| Instant::now() + (began.elapsed() * 10).max(5 * SECOND));
             updated(copied);
-            let began = Instant::now();
             while timeout(SECOND, changes.recv()).await.is_err()
-                && again.is_none_or(|again| began.elapsed() < again)
+                && again.is_none_or(|again| Instant::now() < again)
                 && Handle::from_path(&self.from).ok() == watched
             {}
             // A build or a checkout changes much at once.
-            let began = Instant::now();
-            while began.elapsed() < Duration::from_secs(2)
-                && timeout(Duration::from_millis(200), changes.recv()).await.is_ok()
-            {}
+            let settled = async { while timeout(SECOND / 5, changes.recv()).await.is_ok() {} };
+            let _ = timeout(2 * SECOND, settled).await;
         }
     }
 }
 
 pub async fn status(scope: Scope) -> Result<String> {
     let status: Status = local::ask(scope, &Local::Status).await?;
-    let mode = format!("{:?}", status.mode).to_lowercase();
     let clipboard = if status.clipboard { " It shares its clipboard." } else { "" };
-    let mut shown = format!("This machine is {}, in {mode} mode.{clipboard}\n", status.name);
+    let mut shown = format!("This machine is {}, in {} mode.{clipboard}\n", status.name, status.mode);
     if status.machines.is_empty() {
         shown += "No other machines yet. Pair one with `reach invite` there and `reach join` here.";
     }

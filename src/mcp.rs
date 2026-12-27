@@ -13,11 +13,10 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::Mutex,
-    task::JoinHandle,
 };
 
 use crate::{
-    client::{self, Mirror, forward, offer, summary},
+    client::{self, Forward, Mirror, forward, offer, summary},
     config::Scope,
     files::{MAX_TEXT, whole_characters},
     local,
@@ -31,9 +30,6 @@ const MAX_PICTURE: u64 = 8 << 20;
 const INTRO: &str = "Work on the user's other machines. Start with `machines` to see them and what each one lets you \
 do. Commands run in that machine's own shell (`run` says which). Paths may start with `~`; elsewhere a remote path is \
 written `machine:path`.";
-
-/// The port, and for one that leads here the task that can end.
-type Forward = (u16, Option<JoinHandle<anyhow::Error>>);
 
 struct Server {
     scope: Scope,
@@ -331,17 +327,13 @@ impl Server {
                 let reverse = a["reverse"] == true;
                 let wanted = format!("{machine} {host}:{port} {local:?} {reverse}");
                 let mut forwards = self.forwards.lock().await;
-                let open =
-                    forwards.get(&wanted).filter(|(_, task)| !task.as_ref().is_some_and(JoinHandle::is_finished));
-                let at = match open {
+                let at = match forwards.get(&wanted).filter(|(_, task)| !task.is_finished()) {
                     Some((at, _)) => *at,
                     None => {
                         let (machine, host) = (machine.clone(), host.clone());
-                        let (at, task) = if reverse {
-                            let (at, task) = offer(scope, machine, host, port, local).await?;
-                            (at, Some(task))
-                        } else {
-                            (forward(scope, machine, host, port, local).await?, None)
+                        let (at, task) = match reverse {
+                            true => offer(scope, machine, host, port, local).await?,
+                            false => forward(scope, machine, host, port, local).await?,
                         };
                         forwards.insert(wanted, (at, task));
                         at

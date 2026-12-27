@@ -1,5 +1,7 @@
 //! What the person at this machine is asked and shown when another machine uses it. `Mode` says how much they are asked.
 
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+
 use std::{
     collections::HashMap,
     sync::{
@@ -24,10 +26,8 @@ const SCREEN_IDLE: Duration = Duration::from_secs(600);
 const HOLD: Duration = Duration::from_secs(60);
 const LONGER: Duration = Duration::from_secs(15 * 60);
 /// How long the screen stays lit after it was used, since agents think between two clicks.
-#[cfg(any(windows, target_os = "macos"))]
 const LINGER: Duration = Duration::from_secs(20);
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub struct Question {
     pub title: String,
     pub text: String,
@@ -40,7 +40,6 @@ pub struct Question {
     pub otherwise: bool,
 }
 
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 impl Question {
     pub fn text(&self, left: u32) -> String {
         let end = if self.otherwise { "Goes ahead" } else { "Refused" };
@@ -48,8 +47,7 @@ impl Question {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Yes,
     Longer,
@@ -71,7 +69,6 @@ pub struct Person {
     /// Held while a question is open: one at a time.
     asking: tokio::sync::Mutex<()>,
     answers: Mutex<Answers>,
-    #[cfg(any(windows, target_os = "macos"))]
     lit_until: Mutex<Option<Instant>>,
 }
 
@@ -81,7 +78,6 @@ impl Person {
             scope,
             asking: Default::default(),
             answers: Default::default(),
-            #[cfg(any(windows, target_os = "macos"))]
             lit_until: Default::default(),
         })
     }
@@ -211,10 +207,9 @@ impl Person {
     }
 
     /// Lights up the edges of the screen, until it has not been used for a while.
-    #[cfg(any(windows, target_os = "macos"))]
     pub fn light(self: &Arc<Self>) {
         let lit = self.lit_until.lock().unwrap().replace(Instant::now() + LINGER).is_some();
-        if lit {
+        if lit || cfg!(not(any(windows, target_os = "macos"))) {
             return;
         }
         let person = self.clone();
@@ -227,25 +222,17 @@ impl Person {
                 light.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
                 light.spawn()
             });
-            loop {
-                let left = {
-                    let mut until = person.lit_until.lock().unwrap();
-                    let left = until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()));
-                    if left.is_zero() {
-                        *until = None;
-                        break;
-                    }
-                    left
-                };
-                tokio::time::sleep(left).await;
+            let lit_until = || {
+                let mut until = person.lit_until.lock().unwrap();
+                until.take_if(|until| *until <= Instant::now());
+                *until
+            };
+            while let Some(until) = lit_until() {
+                tokio::time::sleep_until(until.into()).await;
             }
             if let Ok(mut light) = started {
-                drop(light.stdin.take());
-                let _ = light.wait().await;
+                let _ = light.wait().await; // closes its input first
             }
         });
     }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    pub fn light(self: &Arc<Self>) {}
 }

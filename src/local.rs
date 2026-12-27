@@ -21,9 +21,8 @@ pub async fn ask<T: DeserializeOwned>(scope: Scope, question: &Local) -> Result<
 pub async fn open(scope: Scope, machine: &str, request: &Request) -> Result<Stream> {
     let mut stream = connect(scope).await?;
     let copy = match request {
-        Request::Put { name, .. } => Some(name.clone()),
-        Request::Get { path } | Request::Sync { path, .. } => {
-            path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().map(Into::into)
+        Request::Put { name: what, .. } | Request::Get { path: what } | Request::Sync { path: what, .. } => {
+            Some(what.clone())
         }
         _ => None,
     };

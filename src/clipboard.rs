@@ -15,28 +15,7 @@ pub const MAX: usize = 128 << 20;
 #[cfg(any(windows, target_os = "macos"))]
 const OURS: &str = "dev.reach.shared";
 
-#[cfg(any(windows, target_os = "macos"))]
-const OCCUPIED: &str = "another program holds the clipboard";
-
-impl Copied {
-    #[cfg(any(windows, target_os = "macos"))]
-    fn new(size: Option<(u32, u32)>, data: &[u8]) -> Result<Copied> {
-        Ok(Copied { size, data: zstd::bulk::compress(data, 1)? })
-    }
-
-    fn unpack(&self) -> Result<Vec<u8>> {
-        let data = zstd::bulk::decompress(&self.data, MAX)?;
-        if let Some((width, height)) = self.size {
-            let expected = u128::from(width) * u128::from(height) * 4;
-            // The library ends the whole program over a picture that does not fit its size.
-            if data.is_empty() || data.len() as u128 != expected {
-                bail!("damaged picture");
-            }
-        }
-        Ok(data)
-    }
-}
-
+/// Another number means that something new was copied.
 pub use os::changes;
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -51,27 +30,31 @@ pub fn read() -> Result<Option<Copied>> {
         return Ok(None);
     }
     let mut clipboard = arboard::Clipboard::new()?;
-    match clipboard.get_text() {
-        Ok(text) => return Copied::new(None, text.replace("\r\n", "\n").as_bytes()).map(Some),
-        Err(arboard::Error::ClipboardOccupied) => bail!(OCCUPIED),
-        Err(_) => {}
-    }
-    match clipboard.get_image() {
-        Err(arboard::Error::ClipboardOccupied) => bail!(OCCUPIED),
-        Ok(picture) if picture.bytes.len() <= MAX => {
-            Copied::new(Some((picture.width as u32, picture.height as u32)), &picture.bytes).map(Some)
-        }
-        _ => Ok(None),
-    }
+    let (size, data) = match clipboard.get_text() {
+        Ok(text) => (None, text.replace("\r\n", "\n").into_bytes()),
+        Err(e @ arboard::Error::ClipboardOccupied) => return Err(e.into()),
+        Err(_) => match clipboard.get_image() {
+            Ok(picture) if picture.bytes.len() <= MAX => {
+                (Some((picture.width as u32, picture.height as u32)), picture.bytes.into_owned())
+            }
+            Err(e @ arboard::Error::ClipboardOccupied) => return Err(e.into()),
+            _ => return Ok(None),
+        },
+    };
+    Ok(Some(Copied { size, data: zstd::bulk::compress(&data, 1)? }))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 pub fn write(copied: &Copied) -> Result<()> {
-    let data = copied.unpack()?;
+    let data = zstd::bulk::decompress(&copied.data, MAX)?;
     let _one = USED.lock().unwrap();
     let mut clipboard = arboard::Clipboard::new()?;
     match copied.size {
         Some((width, height)) => {
+            // The library ends the whole program over a picture that does not fit its size.
+            if data.is_empty() || data.len() as u128 != u128::from(width) * u128::from(height) * 4 {
+                bail!("damaged picture");
+            }
             let bytes = data.into();
             clipboard.set_image(arboard::ImageData { width: width as usize, height: height as usize, bytes })?;
         }
@@ -80,66 +63,44 @@ pub fn write(copied: &Copied) -> Result<()> {
             clipboard.set_text(if cfg!(windows) { text.replace('\n', "\r\n") } else { text })?;
         }
     }
-    drop(clipboard);
     os::mark(OURS)
 }
 
 #[cfg(windows)]
 mod os {
-    use anyhow::{Context, Result, bail};
-    use windows_sys::Win32::System::{
-        DataExchange::*,
-        Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock},
-    };
+    use anyhow::Result;
+    use clipboard_win::{Clipboard, is_format_avail, raw, register_format, seq_num};
+
+    /// 5 ms apart: another program can have it open for a moment.
+    const ATTEMPTS: usize = 40;
 
     fn kind(name: &str) -> u32 {
-        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+        register_format(name).map_or(0, u32::from)
     }
 
-    /// Another number means that something new was copied.
     pub fn changes() -> i64 {
-        unsafe { GetClipboardSequenceNumber() }.into()
+        seq_num().map_or(0, |number| number.get().into())
     }
 
     pub fn has(name: &str) -> bool {
-        unsafe { IsClipboardFormatAvailable(kind(name)) != 0 }
-    }
-
-    fn opened<T>(work: impl FnOnce() -> T) -> Result<T> {
-        // Another program can have it open for a moment.
-        let open = (0..20).any(|_| {
-            let open = unsafe { OpenClipboard(std::ptr::null_mut()) } != 0;
-            if !open {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            open
-        });
-        open.then_some(()).context(super::OCCUPIED)?;
-        let done = work();
-        unsafe { CloseClipboard() };
-        Ok(done)
+        is_format_avail(kind(name))
     }
 
     /// See "Cloud Clipboard and Clipboard History Formats" in Microsoft's documentation.
     pub fn stays() -> Result<bool> {
-        let refused = |name| unsafe {
-            let data = GetClipboardData(kind(name));
-            let value = GlobalLock(data).cast::<u32>();
-            let refused = !value.is_null() && value.read_unaligned() == 0;
-            GlobalUnlock(data);
-            refused
+        let _open = Clipboard::new_attempts(ATTEMPTS)?;
+        let refused = |name| {
+            let mut value = [1; 4];
+            raw::get(kind(name), &mut value).is_ok() && value == [0; 4]
         };
         Ok(has("ExcludeClipboardContentFromMonitorProcessing")
-            || opened(|| refused("CanIncludeInClipboardHistory") || refused("CanUploadToCloudClipboard"))?)
+            || refused("CanIncludeInClipboardHistory")
+            || refused("CanUploadToCloudClipboard"))
     }
 
     pub fn mark(name: &str) -> Result<()> {
-        let put = || unsafe { SetClipboardData(kind(name), GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 1)) };
-        if opened(put)?.is_null() {
-            bail!("cannot use the clipboard");
-        }
-        Ok(())
+        let _open = Clipboard::new_attempts(ATTEMPTS)?;
+        Ok(raw::set_without_clear(kind(name), &[0])?)
     }
 }
 
@@ -149,7 +110,6 @@ mod os {
     use objc2_app_kit::NSPasteboard;
     use objc2_foundation::{NSArray, NSString, ns_string};
 
-    /// Another number means that something new was copied.
     pub fn changes() -> i64 {
         NSPasteboard::generalPasteboard().changeCount() as i64
     }
@@ -188,7 +148,6 @@ pub fn read() -> Result<Option<Copied>> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn write(copied: &Copied) -> Result<()> {
-    copied.unpack()?;
+pub fn write(_: &Copied) -> Result<()> {
     bail!("the clipboard is not shared on Linux yet")
 }

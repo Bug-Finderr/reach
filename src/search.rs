@@ -15,7 +15,7 @@ use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::Lossy};
 use ignore::{WalkState, overrides::OverrideBuilder};
 
-use crate::{config::is_private, files::walk_like_git};
+use crate::files::walk;
 
 const MAX_FOUND: usize = 200;
 /// Of one line, since a file that a program made can have everything in one.
@@ -40,20 +40,14 @@ pub fn search(root: &Path, text: Option<&str>, name: Option<&str>, awaited: &Ato
     }
     // Not given to the walk, where a name that fits would bring back hidden files and what git ignores.
     let names = names.build()?;
-    let walk = walk_like_git(root)
-        // A `.git` file can name any path, even one on the network, and this would open it.
-        .git_exclude(false)
-        .filter_entry(|entry| !(entry.file_type().is_some_and(|t| t.is_dir()) && is_private(entry.path())))
-        .build_parallel();
-
     let (found, count) = (Mutex::new(Vec::<(PathBuf, String)>::new()), AtomicUsize::new(0));
-    walk.run(|| {
-        let mut searcher = SearcherBuilder::new();
-        let searcher = searcher
+    // A `.git` file can name any path, even one on the network, and `git_exclude` would open it.
+    walk(root, false).git_exclude(false).build_parallel().run(|| {
+        let mut searcher = SearcherBuilder::new()
             .line_terminator(LineTerminator::crlf())
             .binary_detection(BinaryDetection::quit(0))
-            .heap_limit(Some(MAX_MEMORY));
-        let mut searcher = searcher.build();
+            .heap_limit(Some(MAX_MEMORY))
+            .build();
         let (names, matcher, found, count) = (&names, &matcher, &found, &count);
         Box::new(move |entry| {
             if !awaited.load(Ordering::Relaxed) || count.load(Ordering::Relaxed) >= MAX_FOUND {

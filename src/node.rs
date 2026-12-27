@@ -131,9 +131,10 @@ impl Node {
         }
         let hello: Hello = timeout(ANSWER_TIMEOUT, recv_json(&mut connection.r)).await??;
         let mut changes = self.changed.subscribe();
-        if self.scope.load()?.peer(id).is_none() {
-            return reply::<(), _>(&mut connection.w, Err(STRANGER)).await;
-        }
+        let config = self.scope.load()?;
+        let Some((name, peer)) = config.peer(id) else {
+            return reply::<(), _>(&mut connection.w, Err("this machine does not know you: pair first")).await;
+        };
         self.learn(id, hello.hosts);
         let key = (id, hello.stream);
         let Some(got) = hello.got else {
@@ -142,7 +143,7 @@ impl Node {
             let answering = Answering { node: self.clone(), key, connections, next: Some((connection, 0)) };
             let mut stream = line::open(answering);
             tokio::select! {
-                served = self.serve(id, &mut stream) => return served,
+                served = self.serve(&config, name, peer, &mut stream) => return served,
                 () = changed(&mut changes, id) => return Ok(()),
             }
         };
@@ -199,7 +200,6 @@ impl Node {
         };
         let failed = || format!("cannot connect to {name}");
         let (mut connection, at) = self.dial(peer).await.with_context(failed)?;
-        let id = peer.id;
         let mut calling = Calling {
             node: self.clone(),
             machine: name.into(),
@@ -214,7 +214,7 @@ impl Node {
         };
         calling.greet(&mut connection, None).await.flatten().with_context(failed)?;
         calling.first = Some((connection, 0));
-        Ok((line::open(calling), id, at))
+        Ok((line::open(calling), peer.id, at))
     }
 
     /// The code holds this machine's key, so nobody in between can pose as it, and a secret that works once.
@@ -282,9 +282,8 @@ impl Node {
         Ok((name, paired.groups))
     }
 
-    async fn serve(&self, id: Id, stream: &mut Stream) -> Result<()> {
-        let config = self.scope.load()?;
-        let (name, peer) = config.peer(id).context(STRANGER)?;
+    async fn serve(&self, config: &Config, name: &str, peer: &Peer, stream: &mut Stream) -> Result<()> {
+        let id = peer.id;
         let request: Request = timeout(ANSWER_TIMEOUT, recv_json(&mut stream.r)).await??;
         let access = config.access(self.scope, peer);
         self.scope.log(&format!("{name}  {}", describe(&request)));
@@ -324,13 +323,7 @@ impl Node {
             _ => false,
         };
         let allowed = match allowed {
-            Ok(()) if changes => {
-                let what = describe(&request);
-                tokio::select! {
-                    allowed = self.person.allows_change(id, name, &what) => allowed,
-                    _ = recv(r) => bail!("the caller went away"),
-                }
-            }
+            Ok(()) if changes => while_awaited(r, self.person.allows_change(id, name, &describe(&request))).await?,
             allowed => allowed,
         };
         if allowed.is_err() {
@@ -352,10 +345,7 @@ impl Node {
                 reply(w, listener.as_ref().map(|l| l.local_addr().map_or(port, |at| at.port()))).await?;
                 // Held until the end: the caller asks for the next connection before it uses this one.
                 let listener = listener?;
-                let (tcp, _) = tokio::select! {
-                    joined = listener.accept() => joined?,
-                    _ = recv(r) => bail!("the caller went away"),
-                };
+                let (tcp, _) = while_awaited(r, listener.accept()).await??;
                 reply(w, anyhow::Ok(())).await?;
                 pipe_tcp(tcp, stream).await
             }
@@ -370,17 +360,14 @@ impl Node {
                 let _stop = Stop(Some(|| awaited.store(false, Ordering::Relaxed)));
                 let still = awaited.clone();
                 let searching = blocking(move || search(&path?, text.as_deref(), name.as_deref(), &still));
-                tokio::select! {
-                    found = searching => reply(w, found).await,
-                    _ = recv(r) => bail!("the caller went away"),
-                }
+                reply(w, while_awaited(r, searching).await?).await
             }
             Request::Start(run) => reply(w, self.jobs.start(id, run)).await,
             Request::Jobs => reply(w, anyhow::Ok(self.jobs.list(id))).await,
-            Request::Output { job, from, wait_ms } => tokio::select! {
-                output = self.jobs.output(id, job, from, Duration::from_millis(wait_ms)) => reply(w, output).await,
-                _ = recv(r) => bail!("the caller went away"),
-            },
+            Request::Output { job, from, wait_ms } => {
+                let output = self.jobs.output(id, job, from, Duration::from_millis(wait_ms));
+                reply(w, while_awaited(r, output).await?).await
+            }
             Request::Kill { job } => reply(w, self.jobs.kill(id, job)).await,
             Request::List { path } => {
                 let path = access.path(Right::Read, &path);
@@ -404,7 +391,7 @@ impl Node {
                 let as_folder = path.ends_with(['/', '\\']);
                 let path = access.path(Right::Write, &path).and_then(|path| files::place(path, as_folder, &name));
                 reply(w, path.as_ref().map(drop)).await?;
-                files::recv_tree(path?, access.everywhere(Right::Write), r, w).await.map(drop)
+                files::recv_tree(path?, None, access.everywhere(Right::Write), r, w).await.map(drop)
             }
             Request::Sync { path, from } => {
                 let path = access.path(Right::Write, &path);
@@ -412,7 +399,7 @@ impl Node {
                 let (path, links) = (path?, access.everywhere(Right::Write));
                 let known = self.mirrored.lock().unwrap().entry((id, from, path.clone())).or_default().clone();
                 loop {
-                    files::receive(path.clone(), Some(known.clone()), links, r, w).await?;
+                    files::recv_tree(path.clone(), Some(known.clone()), links, r, w).await?;
                 }
             }
             Request::Get { path } => {
@@ -437,20 +424,15 @@ impl Node {
         loop {
             sleep(SECOND / 2).await;
             let now = clipboard::changes();
-            let Ok(config) = self.scope.load() else { continue };
-            let before = std::mem::replace(&mut seen, now);
-            if now == before || !config.clipboard {
+            if now == seen {
                 continue;
             }
-            let copied = match blocking(clipboard::read).await {
-                // Otherwise it could be a password that was copied after the check for one.
-                Ok(Some(copied)) if clipboard::changes() == now => copied,
-                Ok(_) => continue,
-                Err(_) => {
-                    seen = before;
-                    continue;
-                }
-            };
+            let Ok(config) = self.scope.load() else { continue };
+            let read = if config.clipboard { blocking(clipboard::read).await } else { Ok(None) };
+            let Ok(copied) = read else { continue }; // it is tried again
+            seen = now;
+            // Otherwise it could be a password that was copied after the check for one.
+            let Some(copied) = copied.filter(|_| clipboard::changes() == now) else { continue };
             let copied = Arc::new(copied);
             // Only the newest counts.
             sending.shutdown().await;
@@ -603,18 +585,14 @@ impl Calling {
         }))
     }
 
-    /// Asks first when a copy would leave the cable. After that, the connection at hand is too old to use.
-    async fn may_use(&mut self, at: SocketAddr, program: &mut Program) -> bool {
-        let Some(what) = &self.copy else { return true };
-        if is_cable(at) || !self.on_cable || self.network == Some(true) {
-            return true;
-        }
+    /// Asks whether a copy may leave the cable, unless the cable comes back first.
+    async fn ask(&mut self, program: &mut Program) {
+        let what = self.copy.as_deref().unwrap_or_default();
         tokio::select! {
             yes = self.node.person.allows_network(self.peer.id, &self.machine, what) => self.network = Some(yes),
             found = self.node.find_on_cable(&self.peer) => self.better = Some(found),
             () = program.leaves() => {}
         }
-        false
     }
 }
 
@@ -638,8 +616,9 @@ impl line::Source for Calling {
                 None => self.node.dial(&self.peer).await.ok(),
             };
             if let Some((mut connection, at)) = found {
-                if !self.may_use(at, program).await {
-                    continue;
+                if asks && !is_cable(at) {
+                    self.ask(program).await;
+                    continue; // by now, the connection at hand is too old to use
                 }
                 match self.greet(&mut connection, Some(got)).await {
                     Ok(Ok(theirs)) => {
@@ -705,8 +684,6 @@ impl Drop for Answering {
     }
 }
 
-const STRANGER: &str = "this machine does not know you: pair first";
-
 fn unknown(machine: &str) -> String {
     format!("no machine called `{machine}`")
 }
@@ -718,6 +695,14 @@ async fn changed(changes: &mut broadcast::Receiver<Id>, id: Id) {
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(work).await?
+}
+
+/// Works for a caller that sends nothing more, and stops when it goes away.
+async fn while_awaited<T>(r: &mut Reader, work: impl Future<Output = T>) -> Result<T> {
+    tokio::select! {
+        done = work => Ok(done),
+        _ = recv(r) => bail!("the caller went away"),
+    }
 }
 
 /// Takes as long for a wrong secret as for the right one.

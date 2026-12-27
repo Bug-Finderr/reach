@@ -36,7 +36,7 @@ pub enum Right {
     Forward,
 }
 
-/// When the person at this machine is asked first (see `ask`).
+/// When the person at this machine is asked first (see `person`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -47,6 +47,12 @@ pub enum Mode {
     Ask,
     /// Never
     Bypass,
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&format!("{self:?}").to_lowercase())
+    }
 }
 
 impl fmt::Display for Right {

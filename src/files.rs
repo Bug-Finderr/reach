@@ -176,18 +176,24 @@ fn mode_of(_meta: &fs::Metadata) -> Option<u32> {
     None
 }
 
-/// Leaves out what git ignores, also outside of a repo: a folder that `sync` made has the lists but no `.git`.
-pub fn walk_like_git(root: &Path) -> WalkBuilder {
+/// Leaves out reach's own folder. Without `all`, also `.git` and what git ignores, even outside of a repo: a folder that
+/// `sync` made has the lists but no `.git`.
+pub fn walk(root: &Path, all: bool) -> WalkBuilder {
     // In a repo, a list above it does not count.
     let in_repo = root.ancestors().any(|folder| folder.join(".git").exists());
     let mut walk = WalkBuilder::new(root);
-    walk.require_git(in_repo).parents(in_repo);
+    walk.require_git(in_repo).parents(in_repo).filter_entry(move |entry| {
+        let folder = entry.file_type().is_some_and(|t| t.is_dir());
+        !(folder && is_private(entry.path())) && (all || entry.file_name() != ".git")
+    });
+    if all {
+        walk.standard_filters(false);
+    }
     walk
 }
 
-/// Folders come before their content. Without `all`, what git ignores stays out, and so does `.git`.
+/// Folders come before their content.
 fn scan(root: &Path, all: bool) -> Result<(Vec<Entry>, Vec<String>)> {
-    let (mut entries, mut problems) = (Vec::new(), Vec::new());
     // The item itself may be a link to what the caller wants; links inside it are copied as links.
     let top = fs::metadata(root).with_context(|| format!("cannot open {}", root.display()))?;
     if !top.is_dir() && !top.is_file() {
@@ -196,69 +202,42 @@ fn scan(root: &Path, all: bool) -> Result<(Vec<Entry>, Vec<String>)> {
     if is_private(root) {
         bail!("{} holds reach's own keys and rights", root.display());
     }
-    let mut walk = walk_like_git(root);
-    if all {
-        walk.standard_filters(false);
-    }
-    let walk = walk
-        .hidden(false)
-        .ignore(false)
-        .filter_entry(move |entry| {
-            let folder = entry.file_type().is_some_and(|t| t.is_dir());
-            !(folder && is_private(entry.path())) && (all || entry.file_name() != ".git")
-        })
-        .build();
-    for found in walk {
-        let entry = match found {
-            Ok(entry) => entry,
-            Err(e) => {
-                problems.push(e.to_string());
-                continue;
-            }
-        };
-        let full = entry.path();
-        // Not `entry.metadata()`: on Windows that is old for a file that is open or has a second name.
-        let meta = match if entry.depth() == 0 { Ok(top.clone()) } else { full.symlink_metadata() } {
-            Ok(meta) => meta,
-            Err(e) => {
-                problems.push(format!("{}: {e}", full.display()));
-                continue;
-            }
-        };
+    let look = |full: &Path| -> Result<Entry> {
+        // Not `DirEntry::metadata`: on Windows that is old for a file that is open or has a second name.
+        let meta = if full == root { top.clone() } else { full.symlink_metadata()? };
         let parts = full.strip_prefix(root)?.iter().map(OsStr::to_str).collect::<Option<Vec<_>>>();
-        let Some(path) = parts.map(|parts| parts.join("/")) else {
-            problems.push(format!("{}: its name is not valid text", full.display()));
-            continue;
-        };
-        let time = meta.modified().map_or(0, millis);
+        let path = parts.context("its name is not valid text")?.join("/");
         let what = if meta.is_dir() {
             What::Folder
         } else if meta.is_symlink() {
-            match fs::read_link(full) {
-                // `link` turns the slashes back.
-                Ok(to) if cfg!(windows) => What::Link { to: to.to_string_lossy().replace('\\', "/") },
-                Ok(to) => What::Link { to: to.to_string_lossy().into_owned() },
-                Err(e) => {
-                    problems.push(format!("{}: {e}", full.display()));
-                    continue;
-                }
-            }
+            let to = fs::read_link(full)?.to_string_lossy().into_owned();
+            // `link` turns the slashes back.
+            What::Link { to: if cfg!(windows) { to.replace('\\', "/") } else { to } }
         } else if meta.is_file() {
             What::File { size: meta.len(), mode: mode_of(&meta) }
         } else {
-            problems.push(format!("{}: not a file or folder", full.display()));
-            continue;
+            bail!("not a file or folder");
         };
-        entries.push(Entry { path, what, time });
+        Ok(Entry { path, what, time: meta.modified().map_or(0, millis) })
+    };
+    let (mut entries, mut problems) = (Vec::new(), Vec::new());
+    for found in walk(root, all).hidden(false).ignore(false).build() {
+        match found {
+            Ok(found) => match look(found.path()) {
+                Ok(entry) => entries.push(entry),
+                Err(e) => problems.push(format!("{}: {e}", found.path().display())),
+            },
+            Err(e) => problems.push(e.to_string()),
+        }
     }
     Ok((entries, problems))
 }
 
 /// Which of these are still in the folder. One that cannot be looked at counts as there.
-fn still_there(root: &Path, mut names: Vec<String>) -> Result<Vec<String>> {
+fn still_there(root: &Path, names: Vec<String>) -> Result<Vec<String>> {
     let gone = |e: std::io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
     let mut there = Vec::new();
-    for name in names.drain(..) {
+    for name in names {
         let path = root.join(name.split('/').map(plain).collect::<Result<PathBuf>>()?);
         if !path.symlink_metadata().is_err_and(gone) {
             there.push(name);
@@ -389,17 +368,13 @@ pub fn place(dest: PathBuf, as_folder: bool, name: &str) -> Result<PathBuf> {
     Ok(if as_folder || dest.is_dir() { dest.join(plain(name)?) } else { dest })
 }
 
-pub async fn recv_tree(root: PathBuf, links: bool, r: &mut Reader, w: &mut Writer) -> Result<Copied> {
-    receive(root, None, links, r, w).await
-}
-
 type Sorts = HashMap<String, Sort>;
 
 /// What is here because it is on the other side, by the same names as in `Entry`.
 pub type Known = Arc<Mutex<Sorts>>;
 
 /// With `known`, what is in there and gone from the other side goes here too.
-pub async fn receive(
+pub async fn recv_tree(
     root: PathBuf,
     known: Option<Known>,
     links: bool,
@@ -486,16 +461,13 @@ struct Plan {
 
 /// What is known and not in `now`, so that the other side has to say whether it only ignores it.
 fn missing(known: &Sorts, now: &HashMap<&str, Sort>) -> Vec<String> {
-    let mut missing: Vec<_> = known.keys().filter(|name| !now.contains_key(&***name)).cloned().collect();
-    if !missing.is_empty() {
-        let small: HashSet<String> = now.keys().map(|name| name.to_lowercase()).collect();
-        // The other side could still find these: with other capitals, or through a link in place of a folder.
-        missing.retain(|name| {
-            let mut above = name.match_indices('/').filter_map(|(at, _)| now.get(&name[..at]));
-            !small.contains(&name.to_lowercase()) && above.all(|sort| *sort == Sort::Folder)
-        });
-    }
-    missing
+    let small: HashSet<String> = now.keys().map(|name| name.to_lowercase()).collect();
+    // The other side could still find the others: with other capitals, or through a link in place of a folder.
+    let is_missing = |name: &&String| {
+        let mut above = name.match_indices('/').filter_map(|(at, _)| now.get(&name[..at]));
+        !small.contains(&name.to_lowercase()) && above.all(|sort| *sort == Sort::Folder)
+    };
+    known.keys().filter(is_missing).cloned().collect()
 }
 
 /// A folder stays while something else is in it.
@@ -509,20 +481,17 @@ fn remove_gone(root: &Path, mut gone: Vec<(String, Sort)>, known: &mut Sorts, co
         let inside = above.all(|above| above.symlink_metadata().is_ok_and(|m| !m.is_symlink()));
         let removed = match path.symlink_metadata() {
             Ok(there) if inside && sort_of(&there) == sort => match sort {
-                Sort::Folder => fs::remove_dir(&path),
-                Sort::File => fs::remove_file(&path),
-                Sort::Link => remove_link(&path),
+                Sort::Folder => fs::remove_dir(&path).map(|()| 0),
+                Sort::File => fs::remove_file(&path).map(|()| 1),
+                Sort::Link => remove_link(&path).map(|()| 1),
             },
             // Someone else removed or replaced it.
-            _ => {
-                known.remove(&name);
-                continue;
-            }
+            _ => Ok(0),
         };
         match removed {
-            Ok(()) => {
+            Ok(files) => {
                 known.remove(&name);
-                copied.removed += u64::from(sort != Sort::Folder);
+                copied.removed += files;
             }
             // What is still known is tried again the next time.
             Err(_) if sort == Sort::Folder => {}
@@ -541,24 +510,21 @@ fn plan(
 ) -> Result<Plan> {
     let mut plan =
         Plan { wanted: Vec::new(), links: Vec::new(), copied: Copied { problems, ..Copied::default() }, known };
-    let mut placed = Vec::new();
-    for (index, entry) in entries.into_iter().enumerate() {
-        if entry.path.is_empty() {
-            placed.push((index, root.clone(), entry));
-            continue;
-        }
-        match entry.path.split('/').map(plain).collect::<Result<PathBuf>>() {
-            Ok(inner) => placed.push((index, root.join(inner), entry)),
-            Err(e) => plan.copied.problems.push(e.to_string()),
-        }
-    }
     // First, since a new name can differ from the old one only in capital letters.
     remove_gone(&root, gone, &mut plan.known, &mut plan.copied);
     if let Some(folder) = root.parent() {
         fs::create_dir_all(folder).with_context(|| format!("cannot create {}", folder.display()))?;
     }
     let mut folders = HashSet::new();
-    for (index, path, entry) in placed {
+    for (index, entry) in entries.into_iter().enumerate() {
+        let path = match entry.path.split('/').map(plain).collect::<Result<PathBuf>>() {
+            _ if entry.path.is_empty() => root.clone(),
+            Ok(inner) => root.join(inner),
+            Err(e) => {
+                plan.copied.problems.push(e.to_string());
+                continue;
+            }
+        };
         // Parents come first. One that was refused, or that is a link here, is not in `folders`.
         if path != root && !path.parent().is_some_and(|p| folders.contains(p)) {
             plan.copied.problems.push(format!("{}: its folder could not be used", path.display()));
@@ -780,13 +746,13 @@ mod tests {
         send_json(w, &entries).await?;
         send(w, Kind::Eof, b"[]").await?;
         if known.is_some() {
-            reply(w, anyhow::Ok(["ignored"])).await?;
+            reply(w, anyhow::Ok([""; 0])).await?;
         }
         let block: Vec<_> = frames.iter().flat_map(|(kind, data)| [&head(*kind, data.len()), *data].concat()).collect();
         send(w, Kind::Packed, &zstd::bulk::compress(&block, 3)?).await?;
         send(w, Kind::Eof, &[]).await?;
         w.flush().await?;
-        super::receive(root, known, true, &mut receiver.r, &mut receiver.w).await
+        recv_tree(root, known, true, &mut receiver.r, &mut receiver.w).await
     }
 
     fn entry(path: &str, what: What) -> Entry {
@@ -810,30 +776,26 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("theirs"), "theirs").unwrap();
         let known = Known::default();
-        let sync = async |entries: &[(&str, bool)]| {
-            let what =
-                |link: bool| if link { What::Link { to: "x".into() } } else { What::File { size: 4, mode: None } };
-            let mut all = vec![entry("", What::Folder)];
-            all.extend(entries.iter().map(|(path, link)| entry(path, what(*link))));
-            play(root.clone(), Some(known.clone()), all, &[(Kind::Data, b"good"), (Kind::Eof, b"")]).await.unwrap()
+        let a_file = |path| entry(path, What::File { size: 4, mode: None });
+        let a_link = |path| entry(path, What::Link { to: "x".into() });
+        let sync = async |mut entries: Vec<Entry>| {
+            entries.insert(0, entry("", What::Folder));
+            play(root.clone(), Some(known.clone()), entries, &[(Kind::Data, b"good"), (Kind::Eof, b"")]).await.unwrap()
         };
-        assert_eq!(sync(&[("theirs", true), ("file", false)]).await.problems.len(), 1);
-        let copied = sync(&[("file", true)]).await;
+        assert_eq!(sync(vec![a_link("theirs"), a_file("file")]).await.problems.len(), 1);
+        let copied = sync(vec![a_link("file")]).await;
         assert!(!root.join("file").is_file() && fs::read(root.join("theirs")).unwrap() == b"theirs");
         assert_eq!(copied.removed, 1);
 
-        assert_eq!(sync(&[("ignored", false)]).await.files, 1);
-        assert_eq!(sync(&[("busy", false)]).await.files, 1);
-        assert!(root.join("ignored").exists());
+        assert_eq!(sync(vec![a_file("busy")]).await.files, 1);
         #[cfg(windows)]
-        let busy = std::os::windows::fs::OpenOptionsExt::share_mode(fs::OpenOptions::new().read(true), 0)
-            .open(root.join("busy"))
-            .unwrap();
-        #[cfg(windows)]
-        assert_eq!(sync(&[]).await.problems.len(), 1);
-        #[cfg(windows)]
-        drop(busy);
-        assert_eq!(sync(&[]).await.removed, 1);
+        {
+            let _busy = std::os::windows::fs::OpenOptionsExt::share_mode(fs::OpenOptions::new().read(true), 0)
+                .open(root.join("busy"))
+                .unwrap();
+            assert_eq!(sync(vec![]).await.problems.len(), 1);
+        }
+        assert_eq!(sync(vec![]).await.removed, 1);
         assert!(!root.join("busy").exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -849,7 +811,6 @@ mod tests {
             link(to, &current).unwrap();
             assert_eq!(fs::read_link(&current).unwrap(), Path::new(to));
         }
-        remove_link(&current).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

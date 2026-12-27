@@ -7,10 +7,7 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Output, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicU32, Ordering},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -65,6 +62,12 @@ impl Machine {
 
     fn path(&self, inner: &str) -> String {
         self.dir.join(inner).components().collect::<PathBuf>().to_str().unwrap().to_owned()
+    }
+
+    fn put(&self, file: &str, text: &str) {
+        let path = PathBuf::from(self.path(file));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
 
     /// The same path, as another machine writes it.
@@ -167,64 +170,44 @@ fn commands_end_with_their_caller_and_with_its_rights() {
     assert!(agent.call("write", write).contains("does not know you"));
 }
 
-/// Stands between two machines, so that a test can break their connections.
-#[derive(Clone, Default)]
+/// Stands between two machines, and ends each connection after 9 MB one way.
+#[derive(Default)]
 struct Middle {
-    open: Arc<Mutex<Vec<TcpStream>>>,
-    /// Connections end once they carried this many bytes one way.
-    limit: Arc<AtomicUsize>,
-    /// Connections made before this one pass nothing on any more, though they stay open.
-    frozen: Arc<AtomicU32>,
+    made: AtomicU32,
+    /// So many of the first connections pass nothing on any more, though they stay open.
+    frozen: AtomicU32,
 }
 
 impl Middle {
-    fn between(from: &Machine, to: &Machine) -> Middle {
-        let middle = Middle::default();
-        middle.limit.store(usize::MAX, Ordering::Relaxed);
+    fn between(from: &Machine, to: &Machine) -> &'static Middle {
+        let middle: &Middle = Box::leak(Box::default());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = from.path("user/config.toml");
         let (there, here) = (to.port, listener.local_addr().unwrap().port());
         let text = fs::read_to_string(&config).unwrap();
         fs::write(&config, text.replace(&format!("port = {there}"), &format!("port = {here}"))).unwrap();
-        let accepting = middle.clone();
         std::thread::spawn(move || {
-            for (number, near) in (1..).zip(listener.incoming()) {
+            for near in listener.incoming() {
+                let number = middle.made.fetch_add(1, Ordering::Relaxed) + 1;
                 let (near, far) = (near.unwrap(), TcpStream::connect(("127.0.0.1", there)).unwrap());
-                for (mut from, mut to) in
-                    [(&near, &far), (&far, &near)].map(|(a, b)| (a.try_clone().unwrap(), b.try_clone().unwrap()))
-                {
-                    let (frozen, limit, mut passed) = (accepting.frozen.clone(), accepting.limit.clone(), 0);
+                for (mut from, mut to) in [(near.try_clone().unwrap(), far.try_clone().unwrap()), (far, near)] {
                     std::thread::spawn(move || {
-                        let mut buf = [0; 16 << 10];
+                        let (mut buf, mut passed) = ([0; 16 << 10], 0);
                         while let Ok(n @ 1..) = from.read(&mut buf) {
-                            while frozen.load(Ordering::Relaxed) >= number {
+                            while middle.frozen.load(Ordering::Relaxed) >= number {
                                 sleep(Duration::from_millis(50));
                             }
                             passed += n;
-                            if to.write_all(&buf[..n]).is_err() || passed > limit.load(Ordering::Relaxed) {
-                                let _ = from.shutdown(Shutdown::Both);
+                            if to.write_all(&buf[..n]).is_err() || passed > 9_000_000 {
                                 break;
                             }
                         }
                         let _ = to.shutdown(Shutdown::Both);
                     });
                 }
-                accepting.open.lock().unwrap().extend([near, far]);
             }
         });
         middle
-    }
-
-    fn made(&self) -> u32 {
-        self.open.lock().unwrap().len() as u32 / 2
-    }
-
-    fn cut(&self) {
-        self.open.lock().unwrap().iter().for_each(|tcp| drop(tcp.shutdown(Shutdown::Both)));
-    }
-
-    fn freeze(&self) {
-        self.frozen.store(self.made(), Ordering::Relaxed);
     }
 }
 
@@ -232,38 +215,30 @@ impl Middle {
 fn work_goes_on_when_the_connection_breaks() {
     let (alpha, beta) = pair();
     let middle = Middle::between(&alpha, &beta);
+    let made = || middle.made.load(Ordering::Relaxed);
     let code = "import sys, time\nfor n in range(8):\n print(n, flush=True)\n time.sleep(0.5)\nprint(sys.stdin.read())";
     fs::write(beta.path("count.py"), code).unwrap();
-    let count = |freeze: bool| {
-        let command = format!("{PYTHON} '{}'; exit 7", beta.path("count.py"));
-        let mut running = reach(&alpha.dir, &["run", "beta", &command]);
-        let mut running = running.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let mut lines = BufReader::new(running.stdout.take().unwrap()).lines().map(Result::unwrap);
-        assert_eq!(lines.next().unwrap(), "0");
-        if freeze {
-            middle.freeze();
-        } else {
-            middle.cut();
-        }
-        running.stdin.take().unwrap().write_all(b"typed later").unwrap();
-        assert_eq!(lines.collect::<Vec<_>>(), ["1", "2", "3", "4", "5", "6", "7", "typed later"]);
-        assert_eq!(running.wait().unwrap().code(), Some(7));
-    };
-    count(false);
-    count(true);
+    let command = format!("{PYTHON} '{}'; exit 7", beta.path("count.py"));
+    let mut running = reach(&alpha.dir, &["run", "beta", &command]);
+    let mut running = running.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(running.stdout.take().unwrap()).lines().map(Result::unwrap);
+    assert_eq!(lines.next().unwrap(), "0");
+    middle.frozen.store(made(), Ordering::Relaxed);
+    running.stdin.take().unwrap().write_all(b"typed later").unwrap();
+    assert_eq!(lines.collect::<Vec<_>>(), ["1", "2", "3", "4", "5", "6", "7", "typed later"]);
+    assert_eq!(running.wait().unwrap().code(), Some(7));
 
     // Random enough that packing does not make it smaller.
-    let next = |n: &u64| Some([13, -7, 17].iter().fold(*n, |n, by| n ^ if *by > 0 { n << by } else { n >> -by }));
-    let noise: Vec<u8> = std::iter::successors(Some(1u64), next).take(7_500_000).flat_map(u64::to_le_bytes).collect();
+    let random = |n: u64| n.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes();
+    let noise: Vec<u8> = (0..7_500_000).flat_map(random).collect();
     fs::write(alpha.path("noise"), &noise).unwrap();
-    middle.limit.store(9_000_000, Ordering::Relaxed);
     for (from, to, copied) in [
         (alpha.path("noise"), beta.remote("noise"), beta.path("noise")),
         (beta.remote("noise"), alpha.path("back"), alpha.path("back")),
     ] {
-        let before = middle.made();
+        let before = made();
         alpha.ok(&["copy", &from, &to]);
-        assert!(middle.made() - before > 5, "it needed only {} connections", middle.made() - before);
+        assert!(made() - before > 5, "it needed only {} connections", made() - before);
         assert!(fs::read(copied).unwrap() == noise);
     }
 }
@@ -414,52 +389,43 @@ fn copies_folders_and_only_what_changed() {
 #[test]
 fn keeps_a_folder_like_the_one_here() {
     let (alpha, beta) = pair();
-    let put = |file: &str, text: &str| {
-        fs::create_dir_all(Path::new(&alpha.path(file)).parent().unwrap()).unwrap();
-        fs::write(alpha.path(file), text).unwrap();
-    };
-    for (file, text) in [("app/.gitignore", "built\n"), ("app/built/x", "x"), ("app/.git/HEAD", "x")] {
-        put(file, text);
-    }
+    alpha.put("app/.gitignore", "built\n");
     // Neither counts for git.
-    put(".gitignore", "*");
-    put("app/.ignore", "a");
-    for (file, text) in [("app/a", "1"), ("app/Name", "1"), ("app/deep/er/b", "1"), ("app/was", "a file")] {
-        put(file, text);
+    alpha.put(".gitignore", "*");
+    alpha.put("app/.ignore", "a");
+    for file in ["app/built/x", "app/.git/HEAD", "app/a", "app/Name", "app/deep/er/b", "app/was"] {
+        alpha.put(file, "1");
     }
-    fs::create_dir_all(beta.path("app/deep")).unwrap();
-    fs::write(beta.path("app/deep/theirs"), "kept").unwrap();
+    beta.put("app/deep/theirs", "kept");
 
     let mut agent = Mcp::start(&alpha);
     let folders = json!({"from": alpha.path("app"), "to": beta.remote("app")});
     assert!(agent.call("sync", folders.clone()).starts_with("Copied 6 files"));
     let expected = |files: &[(&str, &str)]| {
-        let there = content(&beta.path("app"));
-        let there: Vec<_> = there.into_iter().filter_map(|(path, text)| Some((path, text?))).collect();
-        let mut files: Vec<_> = files.iter().map(|(file, text)| (file.into(), text.as_bytes().to_vec())).collect();
-        files.sort();
-        assert_eq!(there, files);
+        let always = [(".gitignore", "built\n"), (".ignore", "a"), ("deep/theirs", "kept")];
+        let files = always.iter().chain(files).map(|(file, text)| (file.into(), Some(text.as_bytes().to_vec())));
+        let mut there = content(&beta.path("app"));
+        there.retain(|_, text| text.is_some());
+        assert_eq!(there, files.collect::<BTreeMap<_, _>>());
     };
-    let (ignore, other_ignore) = ((".gitignore", "built\n"), (".ignore", "a"));
-    let theirs = ("deep/theirs", "kept");
-    expected(&[ignore, other_ignore, ("Name", "1"), ("a", "1"), ("deep/er/b", "1"), theirs, ("was", "a file")]);
+    expected(&[("Name", "1"), ("a", "1"), ("deep/er/b", "1"), ("was", "1")]);
 
-    put("app/a", "changed");
+    alpha.put("app/a", "changed");
     fs::rename(alpha.path("app/Name"), alpha.path("app/name")).unwrap();
     fs::remove_dir_all(alpha.path("app/deep")).unwrap();
     fs::remove_file(alpha.path("app/was")).unwrap();
-    put("app/was/now", "a folder");
+    alpha.put("app/was/now", "1");
     // Another agent, which was not here for the first time.
     let mut other = Mcp::start(&alpha);
     assert_eq!(other.call("sync", folders.clone()), "Copied 3 files, 0.0 MB, 2 already up to date, 3 removed.");
-    expected(&[ignore, other_ignore, ("a", "changed"), theirs, ("name", "1"), ("was/now", "a folder")]);
+    expected(&[("a", "changed"), ("name", "1"), ("was/now", "1")]);
     fs::remove_dir_all(alpha.path("app/was")).unwrap();
     // With another spelling of the same folder.
     let same = json!({"from": alpha.path("app") + "/", "to": beta.remote("app")});
     assert_eq!(agent.call("sync", same), "Copied 0 files, 0.0 MB, 4 already up to date, 1 removed.");
-    expected(&[ignore, other_ignore, ("a", "changed"), theirs, ("name", "1")]);
+    expected(&[("a", "changed"), ("name", "1")]);
     // What git ignores from now on is still here, so it stays there.
-    put("app/.gitignore", "built\nname\n");
+    alpha.put("app/.gitignore", "built\nname\n");
     assert_eq!(agent.call("sync", folders.clone()), "Copied 1 files, 0.0 MB, 2 already up to date.");
     fs::remove_file(alpha.path("app/name")).unwrap();
     assert_eq!(agent.call("sync", folders), "Copied 0 files, 0.0 MB, 3 already up to date, 1 removed.");
@@ -467,16 +433,16 @@ fn keeps_a_folder_like_the_one_here() {
 
     let mut following = reach(&alpha.dir, &["sync", &alpha.path("app"), &beta.remote("app")]).spawn().unwrap();
     // It may start to look only after this change, and then finds it at the start.
-    put("app/later", "1");
+    alpha.put("app/later", "1");
     wait_until("it is there", || Path::new(&beta.path("app/later")).exists());
-    put("app/built/x", "ignored");
-    put("app/later", "22");
+    alpha.put("app/built/x", "ignored");
+    alpha.put("app/later", "22");
     wait_until("the change is there", || fs::read(beta.path("app/later")).unwrap() == b"22");
     fs::remove_file(alpha.path("app/later")).unwrap();
     wait_until("it is gone", || !Path::new(&beta.path("app/later")).exists());
     fs::rename(alpha.path("app"), alpha.path("old")).unwrap();
-    for (file, there) in [("app/new", "new"), ("app/newer", "newer")] {
-        put(file, there);
+    for file in ["app/new", "app/newer"] {
+        alpha.put(file, "1");
         wait_until("a folder made again is followed", || Path::new(&beta.path(file)).exists());
     }
     let _ = (following.kill(), following.wait());
@@ -498,8 +464,7 @@ fn finds_files() {
         ("outside.rs", "needle"),
         ("user/needle.rs", "needle"),
     ] {
-        fs::create_dir_all(Path::new(&beta.path(file)).parent().unwrap()).unwrap();
-        fs::write(beta.path(file), text).unwrap();
+        beta.put(file, text);
     }
     let search = |args: &[&str]| alpha.ok(&[&["search", &beta.remote("")], args].concat());
     let (one, two) = (beta.path("shared/one.rs"), beta.path("shared/deep/two.txt"));

@@ -90,7 +90,7 @@ enum Action {
         #[arg(short, long)]
         name: Option<String>,
     },
-    /// Bring a port from another machine to this one
+    /// Open a port here that leads to another machine, or the other way round with --reverse
     Forward {
         machine: String,
         /// 3000, 8080:3000, or 8080:host:3000 (where it opens:where it leads)
@@ -172,7 +172,7 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
         }
         Action::Mode { mode } => {
             let mode: Mode = local::ask(scope, &Local::Mode { mode }).await?;
-            println!("{}", format!("{mode:?}").to_lowercase());
+            println!("{mode}");
         }
         Action::Run { machine, folder, shell, mut command } => {
             let command = match command.len() {
@@ -237,12 +237,12 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
             if reverse {
                 let (at, ended) = client::offer(scope, name, host.into(), remote, local).await?;
                 println!("127.0.0.1:{at} on {machine} reaches {host}:{remote} from here. Press Ctrl+C to stop.");
-                return Err(ended.await?);
+                ended.await??;
             } else {
-                let at = client::forward(scope, name, host.into(), remote, local).await?;
+                let (at, ended) = client::forward(scope, name, host.into(), remote, local).await?;
                 println!("127.0.0.1:{at} reaches {host}:{remote} from {machine}. Press Ctrl+C to stop.");
+                ended.await??;
             }
-            std::future::pending::<()>().await;
         }
         Action::Screen { machine, tool, arguments, out } => {
             let arguments = serde_json::from_str(&arguments).context("the arguments are not JSON")?;
