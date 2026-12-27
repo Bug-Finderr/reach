@@ -199,7 +199,7 @@ impl Person {
             title: format!("{name} wants to do this {role}"),
             text: what.into(),
             yes: "Allow",
-            longer: Some("Allow for 15 minutes"),
+            longer: Some("Allow all for 15 minutes"),
             no: "Don't allow",
             seconds: 30,
             otherwise: false,

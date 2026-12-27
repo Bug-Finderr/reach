@@ -271,21 +271,20 @@ impl Line {
     async fn receive(&self, r: &mut Reader) -> Result<bool> {
         // Of the data message at hand. Its bytes count as they come, so that even short connections get somewhere.
         let mut rest = 0;
+        let mut buf = vec![0; PIECE];
         loop {
             if rest > 0 {
-                let mut data = vec![0; rest.min(PIECE)];
-                let n = some(r, &mut data).await?;
+                let n = some(r, &mut buf[..rest.min(PIECE)]).await?;
                 if n == 0 {
                     return Ok(false);
                 }
-                data.truncate(n);
                 rest -= n;
                 let mut state = self.state.lock().unwrap();
                 state.got += n as u64;
                 if state.got - state.passed_on > 2 * KEEP as u64 {
                     bail!("the other side sends more than it may");
                 }
-                state.waiting.push_back(data);
+                state.waiting.push_back(buf[..n].to_vec());
                 self.arrived.notify_one();
                 continue;
             }

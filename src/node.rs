@@ -291,8 +291,9 @@ impl Node {
             // `access.path` checks these.
             Request::List { .. } | Request::Read { .. } | Request::Get { .. } => Ok(()),
             // Also here, so that nobody is asked about something that is refused anyway.
-            Request::Write { path, .. } | Request::Edit { path, .. } | Request::Put { path, .. } => {
-                access.path(Right::Write, path).map(drop)
+            Request::Write { path, .. } | Request::Put { path, .. } => access.path(Right::Write, path).map(drop),
+            Request::Edit { path, .. } => {
+                access.path(Right::Read, path).and_then(|_| access.path(Right::Write, path)).map(drop)
             }
         };
         let data = match &request {
@@ -699,6 +700,9 @@ fn describe(request: &Request) -> String {
     let letters: Vec<char> = text.chars().collect();
     match letters.len() {
         ..=600 => text,
-        n => format!("{} [...] {}", String::from_iter(&letters[..300]), String::from_iter(&letters[n - 300..])),
+        n => {
+            let (start, end) = (String::from_iter(&letters[..300]), String::from_iter(&letters[n - 300..]));
+            format!("{start} [... {} characters not shown ...] {end}", n - 600)
+        }
     }
 }
