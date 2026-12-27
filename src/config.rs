@@ -96,6 +96,9 @@ pub struct Config {
     /// They have to share theirs too.
     #[serde(default)]
     pub clipboard: bool,
+    /// Whether the other machines show up in File Explorer or Finder here.
+    #[serde(default)]
+    pub files: bool,
     #[serde(default)]
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
@@ -130,6 +133,30 @@ impl Access {
 
     pub fn everywhere(&self, right: Right) -> bool {
         self.groups.iter().any(|g| g.can.contains(&right) && g.folders.is_empty())
+    }
+
+    /// The folders to start from when looking around, by name.
+    pub fn places(&self) -> Result<Vec<(String, PathBuf)>> {
+        if self.everywhere(Right::Read) {
+            let mut all = vec![("Home".into(), home()?)];
+            if cfg!(windows) {
+                let drives = ('A'..='Z').map(|letter| (letter.to_string(), PathBuf::from(format!(r"{letter}:\"))));
+                all.extend(drives.filter(|(_, root)| root.is_dir()));
+            } else {
+                all.push(("Disk".into(), "/".into()));
+            }
+            return Ok(all);
+        }
+        let mut all = BTreeMap::new();
+        for folder in self.groups.iter().filter(|g| g.can.contains(&Right::Read)).flat_map(|g| &g.folders) {
+            let folder = expand(&folder.to_string_lossy())?;
+            let name = folder.file_name().map_or("Disk".into(), |name| name.to_string_lossy().into_owned());
+            let numbered = (2..).map(|n| format!("{name} {n}"));
+            let free = |name: &String| all.get(name).is_none_or(|other| *other == folder);
+            let name = std::iter::once(name.clone()).chain(numbered).find(free).unwrap();
+            all.insert(name, folder);
+        }
+        Ok(all.into_iter().collect())
     }
 
     pub fn path(&self, right: Right, path: &str) -> Result<PathBuf> {
@@ -171,6 +198,12 @@ pub fn is_private(path: &Path) -> bool {
             // A path can have a second form that does not start like `dir`, such as a network path to this machine.
             name(p) == "reach" && [".config", "local", "programdata", "application support"].contains(&&*parent)
         })
+}
+
+/// Whether reach's own folder is in this one, where it would not be found any more after a move.
+pub fn holds_private(folder: &Path) -> bool {
+    let own = [Scope::User, Scope::System].into_iter().filter_map(|s| s.dir().ok()?.canonicalize().ok());
+    folder.canonicalize().is_ok_and(|real| own.into_iter().any(|dir| dir.starts_with(&real)))
 }
 
 /// The real location of a path whose last parts may not exist yet.
@@ -248,7 +281,8 @@ impl Scope {
                 let name = clean_name(&hostname()) + suffix;
                 let (groups, peers) = (BTreeMap::new(), BTreeMap::new());
                 let (listen, mode) = (every_address(), Mode::default());
-                let config = Config { name, port, listen, cable: true, mode, clipboard: false, groups, peers };
+                let config =
+                    Config { name, port, listen, cable: true, mode, clipboard: false, files: false, groups, peers };
                 self.save(&config)?;
                 Ok(config)
             }

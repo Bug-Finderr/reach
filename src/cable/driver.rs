@@ -6,13 +6,11 @@ use std::{fs, io::Error, path::Path, ptr};
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 
+use crate::wide;
+
 /// The class that `winusb.inf` offers its driver to.
 const USB_DEVICE_CLASS: &str = "{88BAE032-5A81-49F0-BC3D-A4FF138216D6}";
 const WINUSB: &str = r"USB\MS_COMP_WINUSB";
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
 
 fn check(result: i32, doing: &'static str) -> Result<()> {
     if result == 0 { Err(Error::last_os_error()).context(doing) } else { Ok(()) }

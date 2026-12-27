@@ -20,9 +20,9 @@ use crate::{
     ui,
 };
 
-/// A screen that nobody used for this long is asked for again.
-const SCREEN_IDLE: Duration = Duration::from_secs(600);
-/// How long a no to the screen, or an answer about the network, holds without asking again.
+/// The screen or the files are asked for again once nobody used them for this long.
+const IDLE: Duration = Duration::from_secs(600);
+/// How long a no to those, or an answer about the network, holds without asking again.
 const HOLD: Duration = Duration::from_secs(60);
 const LONGER: Duration = Duration::from_secs(15 * 60);
 /// How long the screen stays lit after it was used, since agents think between two clicks.
@@ -57,6 +57,7 @@ pub enum Answer {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum About {
     Screen,
+    Files,
     Everything,
     Network,
 }
@@ -146,19 +147,6 @@ impl Person {
         if mode == Mode::Bypass {
             return Ok(());
         }
-        // Also with a yes at hand: no machine may click on an open question.
-        let _one = self.asking.lock().await;
-        if self.known(id, About::Everything, mode) == Some(true) {
-            return Ok(());
-        }
-        match self.known(id, About::Screen, mode) {
-            Some(true) => {
-                self.remember(id, About::Screen, mode, true, SCREEN_IDLE);
-                return Ok(());
-            }
-            Some(false) => bail!("not allowed: the person at this machine said no a moment ago"),
-            None => {}
-        }
         let patient = mode == Mode::Ask;
         let question = Question {
             title: format!("{name} wants to use this computer"),
@@ -174,9 +162,44 @@ impl Person {
             seconds: if patient { 30 } else { 5 },
             otherwise: !patient,
         };
+        self.allows_use(id, About::Screen, mode, question).await
+    }
+
+    /// For every change through a network drive, where copying a folder is thousands of them.
+    pub async fn allows_files(&self, id: Id, name: &str, what: &str) -> Result<()> {
+        let mode = self.mode();
+        if mode != Mode::Ask {
+            return Ok(());
+        }
+        let question = Question {
+            title: format!("{name} wants to change files here"),
+            text: format!("{what}\n\nA yes holds until it has changed nothing for 10 minutes."),
+            yes: "Allow",
+            longer: None,
+            no: "Don't allow",
+            seconds: 20, // a Mac gives up on its drive after 30
+            otherwise: false,
+        };
+        self.allows_use(id, About::Files, mode, question).await
+    }
+
+    /// An answer holds for as long as the use goes on.
+    async fn allows_use(&self, id: Id, about: About, mode: Mode, question: Question) -> Result<()> {
+        // Also with a yes at hand: no machine may click on an open question.
+        let _one = self.asking.lock().await;
+        if self.known(id, About::Everything, mode) == Some(true) {
+            return Ok(());
+        }
+        match self.known(id, about, mode) {
+            Some(true) => {
+                self.remember(id, about, mode, true, IDLE);
+                return Ok(());
+            }
+            Some(false) => bail!("not allowed: the person at this machine said no a moment ago"),
+            None => {}
+        }
         let answer = self.ask(question).await;
-        let how_long = if answer.is_ok() { SCREEN_IDLE } else { HOLD };
-        self.remember(id, About::Screen, mode, answer.is_ok(), how_long);
+        self.remember(id, about, mode, answer.is_ok(), if answer.is_ok() { IDLE } else { HOLD });
         answer.map(drop)
     }
 

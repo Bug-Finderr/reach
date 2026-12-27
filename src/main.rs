@@ -3,6 +3,9 @@ mod cable;
 mod client;
 mod clipboard;
 mod config;
+mod drive;
+#[cfg(any(windows, target_os = "macos"))]
+mod explorer;
 mod files;
 mod install;
 mod line;
@@ -99,6 +102,8 @@ enum Action {
         #[arg(short, long)]
         reverse: bool,
     },
+    /// Show or change whether your other machines show up in File Explorer or Finder here
+    Files { state: Option<Switch> },
     /// Show or change whether what you copy can be pasted on your other machines, and the other way round
     Clipboard { state: Option<Switch> },
     /// Use a screen: list the tools, or call one with JSON arguments
@@ -227,6 +232,10 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
             let on: bool = local::ask(scope, &Local::Clipboard { on: state.map(|s| s == Switch::On) }).await?;
             println!("{}", if on { "on" } else { "off" });
         }
+        Action::Files { state } => {
+            let on: bool = local::ask(scope, &Local::Files { on: state.map(|s| s == Switch::On) }).await?;
+            println!("{}", if on { "on" } else { "off" });
+        }
         Action::Forward { machine, port, reverse } => {
             let parts: Vec<&str> = port.split(':').collect();
             let (local, host, remote) = match parts[..] {
@@ -271,13 +280,25 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
         Action::Mcp => mcp::serve(scope).await?,
         Action::Serve => serve(scope).await?,
         Action::Install => install::install()?,
-        Action::Uninstall => install::uninstall()?,
+        Action::Uninstall => {
+            // What the system here remembers of the drives would stay otherwise.
+            if local::ask::<bool>(scope, &Local::Files { on: Some(false) }).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            install::uninstall()?;
+        }
         #[cfg(any(windows, target_os = "macos"))]
         Action::Glow => ui::glow()?,
         #[cfg(windows)]
         Action::ReleaseCable => cable::release(&scope.dir()?)?,
     }
     Ok(0)
+}
+
+/// Text for Windows.
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
 }
 
 fn elevated() -> bool {

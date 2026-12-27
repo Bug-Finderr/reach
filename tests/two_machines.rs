@@ -102,7 +102,8 @@ impl Drop for Machine {
 fn reach(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_reach"));
     // A test must not reach the real home folder.
-    command.env("REACH_DIR", dir).env("HOME", dir).env("USERPROFILE", dir).args(args).stdin(Stdio::null());
+    let own = ["REACH_DIR", "HOME", "USERPROFILE", "APPDATA"].map(|name| (name, dir));
+    command.envs(own).args(args).stdin(Stdio::null());
     command
 }
 
@@ -286,6 +287,51 @@ fn a_restart_leaves_nothing_in_the_way() {
     for child in old.iter_mut().chain([&mut again, &mut following]) {
         let _ = (child.kill(), child.wait());
     }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_drive_stays_inside_its_folders() {
+    let link = |to: String, at: String| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J", &at, &to]).output().unwrap().status.success());
+    };
+    let name = "reach-test-drive";
+    let (alpha, beta) = (Machine::start("alpha"), Machine::start(name));
+    alpha.join(&beta, "drop", &[]);
+    for file in ["secret/file", "shared/kept/file", "shared/app/src/file"] {
+        beta.put(file, "1");
+    }
+    link(beta.path("secret"), beta.path("shared/out"));
+    link(beta.path("shared/kept"), beta.path("shared/app/link"));
+
+    let (drive, sign) = if cfg!(windows) {
+        let shortcuts = PathBuf::from(alpha.path(r"Microsoft\Windows\Network Shortcuts"));
+        fs::create_dir_all(&shortcuts).unwrap();
+        (format!(r"\\{name}.localhost\{name}"), shortcuts.join(format!("{name}.lnk")))
+    } else {
+        (format!("/Volumes/{name}"), format!("/Volumes/{name}/shared").into())
+    };
+    alpha.ok(&["files", "on"]);
+    wait_until("the drive is there", || sign.exists());
+    let drive = Path::new(&drive);
+    let top: Vec<_> = fs::read_dir(drive).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(top, ["shared"]);
+    let shared = drive.join("shared");
+    fs::write(shared.join("new"), "from alpha").unwrap();
+    assert_eq!(fs::read_to_string(beta.path("shared/new")).unwrap(), "from alpha");
+    assert_eq!(fs::read_to_string(shared.join("app/link/file")).unwrap(), "1");
+
+    assert!(fs::read_dir(shared.join("out")).is_err());
+    assert!(fs::write(shared.join("out/new"), "").is_err());
+    fs::remove_dir_all(shared.join("app")).unwrap();
+    assert!(!Path::new(&beta.path("shared/app")).exists());
+    assert!(Path::new(&beta.path("shared/kept/file")).exists());
+
+    alpha.ok(&["files", "off"]);
+    wait_until("the drive is gone", || !sign.exists());
 }
 
 #[test]

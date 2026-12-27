@@ -228,6 +228,11 @@ pub enum Request {
     Clipboard {
         size: Option<(u32, u32)>,
     },
+    /// The files here as a network drive with this name. After the answer it is like `Connect`, for SMB.
+    Drive {
+        name: String,
+        password: String,
+    },
     /// Lines of MCP to and from Cua Driver.
     Screen,
 }
@@ -318,6 +323,10 @@ pub enum Local {
     },
     /// Changes it, if one is given.
     Clipboard {
+        on: Option<bool>,
+    },
+    /// Changes it, if one is given.
+    Files {
         on: Option<bool>,
     },
     Invite {
