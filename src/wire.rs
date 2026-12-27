@@ -112,6 +112,7 @@ pub async fn answer<T: DeserializeOwned>(r: &mut Reader) -> Result<T> {
 /// Starts every connection.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Hello {
+    /// The upper half stands for this start of the caller.
     pub stream: u64,
     /// How much of the stream has arrived, or None for a new one.
     pub got: Option<u64>,

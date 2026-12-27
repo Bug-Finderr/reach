@@ -265,9 +265,13 @@ pub async fn send_tree(root: PathBuf, all: bool, r: &mut Reader, w: &mut Writer)
     // The receiver reports these, since it may be the one that asked.
     send(w, Kind::Eof, &serde_json::to_vec(&problems)?).await?;
     w.flush().await?;
-    if !all {
-        let (root, names) = (root.clone(), answer(r).await?);
+    while !all {
+        let (root, names): (_, Vec<String>) = (root.clone(), answer(r).await?);
+        let last = names.len() < ENTRIES_PER_MESSAGE;
         reply(w, spawn_blocking(move || still_there(&root, names)).await?).await?;
+        if last {
+            break;
+        }
     }
     let wanted: Vec<u32> = answer(r).await?;
 
@@ -398,8 +402,17 @@ pub async fn recv_tree(
     let mut gone = Vec::new();
     if asks {
         let now: HashMap<&str, Sort> = entries.iter().map(|entry| (&*entry.path, entry.sort())).collect();
-        reply(w, anyhow::Ok(missing(&known, &now))).await?;
-        let there: HashSet<String> = answer(r).await?;
+        let (missing, mut there) = (missing(&known, &now), HashSet::new());
+        let mut parts = missing.chunks(ENTRIES_PER_MESSAGE);
+        loop {
+            // One that is not full, or empty, is the last.
+            let part = parts.next().unwrap_or_default();
+            reply(w, anyhow::Ok(part)).await?;
+            there.extend(answer::<Vec<String>>(r).await?);
+            if part.len() < ENTRIES_PER_MESSAGE {
+                break;
+            }
+        }
         let is_gone = |(name, sort): &(&String, &Sort)| match now.get(&***name) {
             Some(now) => now != *sort,
             None => !there.contains(*name),

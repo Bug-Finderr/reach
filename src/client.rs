@@ -81,6 +81,7 @@ pub async fn copy(scope: Scope, from: &str, to: &str) -> Result<Copied> {
 pub type Forward = (u16, JoinHandle<Result<()>>);
 
 pub async fn forward(scope: Scope, machine: String, host: String, port: u16, local: Option<u16>) -> Result<Forward> {
+    ask::<Info>(scope, &machine, &Request::Info).await?;
     let listener = listen_here(local.unwrap_or(port), local.is_some()).await?;
     let at = listener.local_addr()?.port();
     let task = tokio::spawn(async move {
@@ -134,7 +135,9 @@ pub async fn offer(scope: Scope, machine: String, host: String, port: u16, there
 
 /// A folder on another machine that is kept like one here, without what git ignores.
 pub struct Mirror {
+    scope: Scope,
     from: PathBuf,
+    to: String,
     stream: Stream,
 }
 
@@ -147,15 +150,16 @@ impl Mirror {
         if !from.is_dir() {
             bail!("{} is not a folder", from.display());
         }
-        if path.ends_with(['/', '\\']) {
+        // `copy` would make a folder in there, and this would mix the content with what is there.
+        if path.ends_with(['/', '\\']) || name_of(path).is_err() {
             let name = name_of(&from.to_string_lossy())?;
-            bail!("name the folder itself, without a slash at the end, like `{machine}:{path}{name}`");
+            bail!("name the folder itself, like `{machine}:~/{name}`");
         }
         // The other machine remembers it by this name.
         let name = from.canonicalize()?.to_string_lossy().into_owned();
         let mut stream = open(scope, machine, &Request::Sync { path: path.into(), from: name }).await?;
         answer::<()>(&mut stream.r).await?;
-        Ok(Mirror { from, stream })
+        Ok(Mirror { scope, from, to: to.into(), stream })
     }
 
     pub async fn update(&mut self) -> Result<Copied> {
@@ -189,7 +193,14 @@ impl Mirror {
                 watched = now;
             }
             let began = Instant::now();
-            let copied = self.update().await?;
+            let copied = match self.update().await {
+                Ok(copied) => copied,
+                // It ends with a restart of the other machine, for one.
+                Err(_) => {
+                    self = Mirror::open(self.scope, &self.from.to_string_lossy(), &self.to).await?;
+                    self.update().await?
+                }
+            };
             // A file can be in use for a moment.
             let again = (!copied.problems.is_empty()).then(|| Instant::now() + (began.elapsed() * 10).max(5 * SECOND));
             updated(copied);

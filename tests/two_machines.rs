@@ -38,10 +38,19 @@ impl Machine {
             format!("name = \"{name}\"\nport = {port}\nlisten = \"127.0.0.1\"\n{group}"),
         )
         .unwrap();
-        let serving = reach(&dir, &["serve"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let machine = Machine { name, dir, port, serving };
-        wait_until("the instance is up", || machine.run(&["status"]).status.success());
-        machine
+        let serving = Machine::serve(&dir);
+        Machine { name, dir, port, serving }
+    }
+
+    fn serve(dir: &Path) -> Child {
+        let serving = reach(dir, &["serve"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        wait_until("the instance is up", || reach(dir, &["status"]).output().unwrap().status.success());
+        serving
+    }
+
+    fn restart(&mut self) {
+        let _ = (self.serving.kill(), self.serving.wait());
+        self.serving = Machine::serve(&self.dir);
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -244,6 +253,35 @@ fn work_goes_on_when_the_connection_breaks() {
 }
 
 #[test]
+fn a_restart_leaves_nothing_in_the_way() {
+    let (mut alpha, mut beta) = pair();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let offer = |alpha: &Machine| {
+        let args = ["forward", "beta", &format!("{port}:1"), "--reverse"];
+        let mut offer = reach(&alpha.dir, &args).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        BufReader::new(offer.stdout.take().unwrap()).read_line(&mut said).unwrap();
+        assert!(said.contains(&port.to_string()), "{said}");
+        offer
+    };
+    let mut old = [offer(&alpha), reach(&alpha.dir, &["run", "beta", &beat(&beta, "beat")]).spawn().unwrap()];
+    wait_until("it runs", || Path::new(&beta.path("beat")).exists());
+    alpha.restart();
+    wait_until_silent(&beta, "beat");
+    let mut again = offer(&alpha);
+
+    alpha.put("app/before", "1");
+    let mut following = reach(&alpha.dir, &["sync", &alpha.path("app"), &beta.remote("app")]).spawn().unwrap();
+    wait_until("it follows", || Path::new(&beta.path("app/before")).exists());
+    beta.restart();
+    alpha.put("app/after", "1");
+    wait_until("it goes on", || Path::new(&beta.path("app/after")).exists());
+    for child in old.iter_mut().chain([&mut again, &mut following]) {
+        let _ = (child.kill(), child.wait());
+    }
+}
+
+#[test]
 fn rights_hold() {
     let (alpha, beta) = pair();
     let gamma = Machine::start("gamma");
@@ -429,7 +467,9 @@ fn keeps_a_folder_like_the_one_here() {
     assert_eq!(agent.call("sync", folders.clone()), "Copied 1 files, 0.0 MB, 2 already up to date.");
     fs::remove_file(alpha.path("app/name")).unwrap();
     assert_eq!(agent.call("sync", folders), "Copied 0 files, 0.0 MB, 3 already up to date, 1 removed.");
-    alpha.refused(&["sync", &alpha.path("app"), &format!("{}/", beta.remote("app"))], "without a slash");
+    for home in ["beta:", "beta:~", "beta:.", &format!("{}/", beta.remote("app"))] {
+        alpha.refused(&["sync", &alpha.path("app"), home], "name the folder itself");
+    }
 
     let mut following = reach(&alpha.dir, &["sync", &alpha.path("app"), &beta.remote("app")]).spawn().unwrap();
     // It may start to look only after this change, and then finds it at the start.
@@ -590,6 +630,7 @@ fn forwards_ports() {
         }
     });
     for reverse in [&[][..], &["--reverse"]] {
+        alpha.refused(&[&["forward", "gamma", "1"], reverse].concat(), "no machine called");
         alpha.refused(&[&["forward", "beta", &format!("{port}:{port}")], reverse].concat(), "is taken");
         let mut forward = reach(&alpha.dir, &[&["forward", "beta", &port.to_string()], reverse].concat());
         let mut forward = forward.stdout(Stdio::piped()).spawn().unwrap();

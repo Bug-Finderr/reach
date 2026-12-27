@@ -143,6 +143,8 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("reach: {e:#}");
+            // A stopped copy still has to remove its unfinished files.
+            runtime.shutdown_timeout(5 * node::SECOND);
             std::process::exit(1);
         }
     }
@@ -190,7 +192,10 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
         }
         Action::Copy { from, to } => {
             let began = std::time::Instant::now();
-            let copied = client::copy(scope, &from, &to).await?;
+            let copied = tokio::select! {
+                copied = client::copy(scope, &from, &to) => copied?,
+                _ = tokio::signal::ctrl_c() => bail!("stopped"),
+            };
             for problem in &copied.problems {
                 eprintln!("problem: {problem}");
             }

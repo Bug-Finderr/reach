@@ -57,6 +57,8 @@ struct Invite {
 
 pub struct Node {
     scope: Scope,
+    /// Another number after each start.
+    start: u32,
     me: Me,
     port: u16,
     listen: Ipv4Addr,
@@ -94,6 +96,7 @@ impl Node {
         let addresses = fs::read(scope.dir()?.join(ADDRESSES)).ok();
         let node = Arc::new(Node {
             scope,
+            start: u32::from_le_bytes(net::random()?),
             me,
             port: config.port,
             listen: config.listen,
@@ -139,7 +142,12 @@ impl Node {
         let key = (id, hello.stream);
         let Some(got) = hello.got else {
             let (to, connections) = mpsc::channel(1);
-            self.streams.lock().unwrap().insert(key, to);
+            {
+                let mut streams = self.streams.lock().unwrap();
+                // Nobody comes back for those from before the caller started again.
+                streams.retain(|(from, stream), _| *from != id || stream >> 32 == hello.stream >> 32);
+                streams.insert(key, to);
+            }
             let answering = Answering { node: self.clone(), key, connections, next: Some((connection, 0)) };
             let mut stream = line::open(answering);
             tokio::select! {
@@ -204,7 +212,7 @@ impl Node {
             node: self.clone(),
             machine: name.into(),
             peer: peer.clone(),
-            stream: u64::from_le_bytes(net::random()?),
+            stream: u64::from(self.start) << 32 | u64::from(u32::from_le_bytes(net::random()?)),
             copy,
             at,
             on_cable: is_cable(at),

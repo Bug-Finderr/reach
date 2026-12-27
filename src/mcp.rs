@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::Mutex,
+    time::timeout,
 };
 
 use crate::{
@@ -20,6 +21,7 @@ use crate::{
     config::Scope,
     files::{MAX_TEXT, whole_characters},
     local,
+    net::ANSWER_TIMEOUT,
     screen::Cua,
     wire::{Command, Copied, Item, JobInfo, Output, Request, Run},
 };
@@ -37,12 +39,10 @@ struct Server {
     screens: Mutex<HashMap<String, Arc<Mutex<Option<Cua>>>>>,
     /// Ports, by what was asked for.
     forwards: Mutex<HashMap<String, Forward>>,
-    /// By both folders.
-    mirrors: Mutex<HashMap<String, Arc<Mutex<Option<Mirror>>>>>,
 }
 
 pub async fn serve(scope: Scope) -> Result<()> {
-    let server = Server { scope, screens: Mutex::default(), forwards: Mutex::default(), mirrors: Mutex::default() };
+    let server = Server { scope, screens: Mutex::default(), forwards: Mutex::default() };
     let server = Arc::new(server);
     let mut running: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -302,19 +302,7 @@ impl Server {
                 text(shorten(&client::ask::<String>(scope, string("machine")?, &search).await?))
             }
             "copy" => copied(&client::copy(scope, string("from")?, string("to")?).await?),
-            "sync" => {
-                let (from, to) = (string("from")?, string("to")?);
-                let slot = self.mirrors.lock().await.entry(format!("{from}\n{to}")).or_default().clone();
-                let mut slot = slot.lock().await;
-                // As in `screen`.
-                let mut mirror = match slot.take() {
-                    Some(mirror) => mirror,
-                    None => Mirror::open(scope, from, to).await?,
-                };
-                let updated = mirror.update().await?;
-                *slot = Some(mirror);
-                copied(&updated)
-            }
+            "sync" => copied(&Mirror::open(scope, string("from")?, string("to")?).await?.update().await?),
             "screen" => self.screen(string("machine")?, a["tool"].as_str(), &a["arguments"]).await?,
             "forward" => {
                 let machine = string("machine")?.to_owned();
@@ -354,7 +342,13 @@ impl Server {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let ask = Request::Output { job, from, wait_ms: left.as_millis() as u64 };
-            let asked = client::ask(self.scope, machine, &ask).await;
+            // A lost connection is waited for much longer.
+            let Ok(asked) = timeout(left + ANSWER_TIMEOUT, client::ask(self.scope, machine, &ask)).await else {
+                let shown = shorten(&shown);
+                return Ok(format!(
+                    "{shown}\n[no answer from {machine}; it may still run as job {job}: continue with `job` from {from}]"
+                ));
+            };
             let Output { text, next, lost, exit } = asked.with_context(|| format!("cannot follow job {job}"))?;
             if lost > 0 {
                 writeln!(shown, "[{lost} bytes were dropped]")?;
