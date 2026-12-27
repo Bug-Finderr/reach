@@ -111,11 +111,14 @@ If you may read everything, the drive has the disks: `C`, `D` and so on for Wind
 - **Many small files** are much faster with [`reach copy`](#copy-files-and-folders). Over a USB 2 cable, big files are as fast here.
 - **When the cable or the other machine goes away**, a copy goes on over whatever comes back within about 15 seconds, without asking. After that programs get an error. File Explorer works again once the machine is back. On a Mac the drive disappears until then.
 - **Links** open what they lead to. One that leads to nothing, out of your folders or back to a folder it is in looks empty. What is behind a link can only be deleted in its real folder, so deleting a folder never takes what its links lead to.
+- **A new file on the other machine** can take 10 seconds to show on Windows.
 - **The same file on two machines.** Nobody is warned when both change it at once.
-- **Names** with any of `" * / : < > ? \ |` in them are missing from the drive. So are the `Icon` file of a Mac folder and, on Windows, names like `con` or `aux`. A folder that holds one can only be deleted on its own machine, even if it looks empty here.
+- **Names** with any of `" * / : < > ? \ |` in them, or a dot or space at the end, are missing from the drive. So are the `Icon` file of a Mac folder and, on Windows, names like `con` or `aux`. A folder that holds one can only be deleted on its own machine, even if it looks empty here. When a Mac puts such a name on the drive, the other machine gets another character in its place, so use `reach copy` for those.
 - **If you may write in some folders only**, you can't move or rename links there, or folders with links in them.
 - **`.DS_Store` and `Thumbs.db`** from Finder and File Explorer are thrown away.
+- **On a Windows disk with exFAT or FAT32**, a deletion leaves a hidden `.smb-deleted` folder.
 - **Free space** is that of a Mac's or Linux machine's main disk. Something bigger that should go to another disk there needs `reach copy`.
+- **Programs that run as administrator** on Windows don't see the drives. Copy an installer here first.
 - **After you eject a drive**, `reach files off` and `reach files on` bring it back.
 
 ## Use the screen

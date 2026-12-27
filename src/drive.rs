@@ -601,14 +601,17 @@ impl Opened {
         found: &Found,
         allowed: bool,
     ) -> Opened {
+        let linked = found.link || found.through;
+        // The link can lead elsewhere by the time of a change.
+        let real = if linked { resolve(&found.full).ok() } else { None };
         Opened {
             inner,
             _files: files,
             drive: drive.clone(),
             path: path.clone(),
-            full: found.full.clone(),
+            full: real.unwrap_or_else(|| found.full.clone()),
             salt,
-            linked: found.link || found.through,
+            linked,
             allowed: Mutex::new(allowed.then(Instant::now)),
         }
     }
@@ -668,6 +671,8 @@ impl Handle for Opened {
     }
     async fn list_dir_sized(&self, pattern: Option<&str>, ea_size: bool) -> SmbResult<Vec<DirEntry>> {
         let mut all = self.inner.list_dir_sized(pattern, ea_size).await?;
+        // Neither Windows nor a Mac can ask for these.
+        all.retain(|entry| !entry.info.name.ends_with(['.', ' ']));
         for DirEntry { info } in &mut all {
             info.file_index = salted(info.file_index, self.salt);
             // The disk lists a link as an empty file, and only that of a Mac or Linux says that it is one.
