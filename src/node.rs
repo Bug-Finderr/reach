@@ -58,7 +58,7 @@ struct Invite {
 }
 
 pub struct Node {
-    scope: Scope,
+    pub scope: Scope,
     /// Another number after each start.
     start: u32,
     me: Me,
@@ -205,16 +205,6 @@ impl Node {
         self.scope.save(&config)?;
         self.show_changed.notify_one();
         Ok(result)
-    }
-
-    pub fn log(&self, text: &str) {
-        self.scope.log(text);
-    }
-
-    /// The machines for File Explorer or Finder. The files of an administrator are not for looking around.
-    pub fn to_show(&self) -> Vec<String> {
-        let names = self.scope.load().ok().filter(|config| config.files).map(|config| config.peers.into_keys());
-        names.into_iter().flatten().filter(|name| !name.ends_with("-admin")).collect()
     }
 
     /// `copy` is what this copies, if it does. A lost connection is looked for again for as long as `patience`.
@@ -374,8 +364,7 @@ impl Node {
             }
             Request::Connect { host, port } => connect(&host, port, stream).await,
             Request::Drive { name: share, password } => {
-                let (person, scope, last) = (self.person.clone(), self.scope, Mutex::default());
-                let guest = Guest { access, person, scope, id, name: name.into(), last };
+                let guest = Guest { person: self.person.clone(), scope: self.scope, id, name: name.into() };
                 drive::serve(guest, &share, &password, stream).await
             }
             Request::Listen { port, exact, group } => {
@@ -541,7 +530,7 @@ impl Node {
                     if self.scope == Scope::System || cfg!(not(any(windows, target_os = "macos"))) {
                         bail!("only a person's own instance on Windows or a Mac can show them");
                     }
-                    #[cfg(any(windows, target_os = "macos"))]
+                    #[cfg(windows)]
                     if on {
                         crate::explorer::check_system()?;
                     }
@@ -779,7 +768,7 @@ async fn relay(from: &mut Reader, to: &mut Writer) -> Result<()> {
     }
 }
 
-pub async fn connect(host: &str, port: u16, stream: &mut Stream) -> Result<()> {
+async fn connect(host: &str, port: u16, stream: &mut Stream) -> Result<()> {
     let tcp = timeout(ANSWER_TIMEOUT, TcpStream::connect((host, port))).await;
     let tcp = tcp.map_err(Into::into).flatten().with_context(|| format!("cannot reach {host}:{port}"));
     reply(&mut stream.w, tcp.as_ref().map(drop)).await?;
@@ -858,7 +847,6 @@ fn describe(request: &Request) -> String {
     one_line(&text)
 }
 
-/// For the log and the person.
 pub fn one_line(text: &str) -> String {
     // Nothing may hide what it does: not a new line, a gap, a character that turns the text around, or length.
     let lines: Vec<_> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();

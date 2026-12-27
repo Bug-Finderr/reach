@@ -282,8 +282,10 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
         Action::Install => install::install()?,
         Action::Uninstall => {
             // What the system here remembers of the drives would stay otherwise.
-            if local::ask::<bool>(scope, &Local::Files { on: Some(false) }).await.is_ok() {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                let _ = local::ask::<bool>(scope, &Local::Files { on: Some(false) }).await;
+                explorer::hide_all(scope).await;
             }
             install::uninstall()?;
         }
@@ -295,7 +297,6 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
     Ok(0)
 }
 
-/// Text for Windows.
 #[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()

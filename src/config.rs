@@ -138,21 +138,21 @@ impl Access {
     /// The folders to start from when looking around, by name.
     pub fn places(&self) -> Result<Vec<(String, PathBuf)>> {
         if self.everywhere(Right::Read) {
-            let mut all = vec![("Home".into(), home()?)];
-            if cfg!(windows) {
-                let drives = ('A'..='Z').map(|letter| (letter.to_string(), PathBuf::from(format!(r"{letter}:\"))));
-                all.extend(drives.filter(|(_, root)| root.is_dir()));
-            } else {
-                all.push(("Disk".into(), "/".into()));
-            }
-            return Ok(all);
+            let disks = ('A'..='Z').map(|letter| (letter.to_string(), PathBuf::from(format!(r"{letter}:\"))));
+            return Ok(match cfg!(windows) {
+                true => disks.filter(|(_, root)| root.is_dir()).collect(),
+                false => vec![("Disk".into(), "/".into())],
+            });
         }
         let mut all = BTreeMap::new();
         for folder in self.groups.iter().filter(|g| g.can.contains(&Right::Read)).flat_map(|g| &g.folders) {
             let folder = expand(&folder.to_string_lossy())?;
             let name = folder.file_name().map_or("Disk".into(), |name| name.to_string_lossy().into_owned());
             let numbered = (2..).map(|n| format!("{name} {n}"));
-            let free = |name: &String| all.get(name).is_none_or(|other| *other == folder);
+            // The systems that look at these do not tell `Work` from `work`.
+            let free = |name: &String| {
+                all.iter().all(|(other, at): (&String, _)| !other.eq_ignore_ascii_case(name) || *at == folder)
+            };
             let name = std::iter::once(name.clone()).chain(numbered).find(free).unwrap();
             all.insert(name, folder);
         }
@@ -171,7 +171,7 @@ impl Access {
         }
         let real = resolve(&path)?;
         if is_private(&real) {
-            bail!("not allowed: {} holds reach's own keys and rights", path.display());
+            bail!("not allowed: {} holds reach's own keys and rights, or is another machine", path.display());
         }
         if self.everywhere(right) {
             return Ok(path);
@@ -187,9 +187,13 @@ impl Access {
 }
 
 /// Whether a path is inside the folder of any reach instance, of any person. The key in there would let a reader pose
-/// as this machine.
+/// as this machine. Or on another machine that is shown here, which gave its rights only to this one.
 pub fn is_private(path: &Path) -> bool {
     let real = resolve(path).unwrap_or_else(|_| path.to_owned());
+    #[cfg(target_os = "macos")]
+    if crate::explorer::shows(&real) {
+        return true;
+    }
     let own = [Scope::User, Scope::System].into_iter().filter_map(|s| s.dir().ok()?.canonicalize().ok());
     own.into_iter().any(|dir| real.starts_with(dir))
         || real.ancestors().any(|p| {
@@ -200,10 +204,19 @@ pub fn is_private(path: &Path) -> bool {
         })
 }
 
-/// Whether reach's own folder is in this one, where it would not be found any more after a move.
-pub fn holds_private(folder: &Path) -> bool {
-    let own = [Scope::User, Scope::System].into_iter().filter_map(|s| s.dir().ok()?.canonicalize().ok());
-    folder.canonicalize().is_ok_and(|real| own.into_iter().any(|dir| dir.starts_with(&real)))
+/// Whether reach's own folder is found through this folder or link, and would not be any more once that is gone.
+pub fn holds_private(path: &Path) -> bool {
+    let Ok(there) = path.symlink_metadata() else { return false };
+    let same = |a: &Path, b: &Path| same_file::is_same_file(a, b).unwrap_or(false);
+    let is = |above: &Path| {
+        if !there.is_symlink() {
+            return there.is_dir() && same(above, path);
+        }
+        let [name, other] = [above, path].map(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+        name == other && above.parent().zip(path.parent()).is_some_and(|(a, b)| same(a, b))
+    };
+    let own = [Scope::User, Scope::System].into_iter().filter_map(|scope| scope.dir().ok());
+    own.flat_map(|dir| [dir.canonicalize().ok(), Some(dir)]).flatten().any(|dir| dir.ancestors().any(is))
 }
 
 /// The real location of a path whose last parts may not exist yet.

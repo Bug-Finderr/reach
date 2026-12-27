@@ -4,17 +4,16 @@ use std::{
     ffi::c_void,
     fs,
     io::{self, ErrorKind},
+    net::{IpAddr, Ipv6Addr},
     path::PathBuf,
     ptr::{null, null_mut},
-    thread::sleep,
-    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
-        Foundation::{ERROR_BAD_NETPATH, ERROR_SESSION_CREDENTIAL_CONFLICT},
+        Foundation::ERROR_SESSION_CREDENTIAL_CONFLICT,
         NetworkManagement::NetManagement::*,
         System::{
             Com::Urlmon::{CoInternetCreateSecurityManager, SZM_CREATE, SZM_DELETE, SZM_FLAGS, URLZONE_INTRANET},
@@ -24,7 +23,7 @@ use windows_sys::{
     core::{HRESULT, PCWSTR},
 };
 
-use crate::wide;
+use crate::{drive::USER, wide};
 
 /// USE_OPTION_TRANSPORT_PARAMETERS and TRANSPORT_INFO, as they are since Windows 11 24H2.
 #[repr(C)]
@@ -47,7 +46,9 @@ struct SecurityManager {
     set_zone_mapping: unsafe extern "system" fn(*mut c_void, u32, PCWSTR, SZM_FLAGS) -> HRESULT,
 }
 
-/// Whether this system can do it.
+/// Where the server for this system listens.
+pub const HERE: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
 pub fn check_system() -> Result<()> {
     let mut version = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
     unsafe { RtlGetVersion(&mut version) };
@@ -57,10 +58,10 @@ pub fn check_system() -> Result<()> {
     Ok(())
 }
 
-/// Shows it to the person. Connecting again replaces an old connection of the same name.
+/// Connecting again replaces an old connection of the same name.
 pub fn connect(machine: &str, port: u16, password: &str) -> Result<()> {
     let share = share(machine);
-    let (mut remote, mut user, mut password, mut domain) = (wide(&share), wide("reach"), wide(password), [0]);
+    let (mut remote, mut user, mut password, mut domain) = (wide(&share), wide(USER), wide(password), [0]);
     let mut transport = Transport {
         option: USE_OPTION_TRANSPORT_PARAMETERS {
             Tag: u32::from_be_bytes(*b"ParT"),
@@ -87,30 +88,39 @@ pub fn connect(machine: &str, port: u16, password: &str) -> Result<()> {
         ..Default::default()
     };
     disconnect(machine)?;
-    let start = Instant::now();
-    loop {
-        match unsafe { NetUseAdd(null(), 5, (&raw const wanted).cast(), null_mut()) } {
-            // Someone opened it while no server was there, which Windows remembers for about 30 seconds.
-            ERROR_BAD_NETPATH if start.elapsed() < Duration::from_secs(60) => sleep(Duration::from_millis(500)),
-            // From a server that is gone: Windows keeps that connection until the file is closed.
-            ERROR_SESSION_CREDENTIAL_CONFLICT => bail!("a program still has a file of {machine} open: close it first"),
-            code => break check(code)?,
-        }
+    match unsafe { NetUseAdd(null(), 5, (&raw const wanted).cast(), null_mut()) } {
+        // From a server that is gone: Windows keeps that connection until the file is closed.
+        ERROR_SESSION_CREDENTIAL_CONFLICT => bail!("a program still has a file of {machine} open: close it first"),
+        code => check(code)?,
     }
-    trust(machine, SZM_CREATE)?;
-    Ok(fs::write(shortcut(machine)?, shortcut_to(&share))?)
+    Ok(trust(machine, SZM_CREATE)?)
+}
+
+/// Shows it to the person, from the folder `start` on.
+pub fn show(machine: &str, start: &str) -> Result<()> {
+    let target = format!(r"{}\{start}", share(machine));
+    Ok(fs::write(shortcut(machine)?, shortcut_to(target.trim_end_matches('\\')))?)
 }
 
 pub fn disconnect(machine: &str) -> Result<()> {
     let code = unsafe { NetUseDel(null(), wide(&share(machine)).as_ptr(), USE_LOTS_OF_FORCE) };
     let connection = if code == NERR_UseNotFound { Ok(()) } else { check(code) };
-    let trusted = trust(machine, SZM_DELETE);
+    // Fails when it was not there.
+    let _ = trust(machine, SZM_DELETE);
     fs::remove_file(shortcut(machine)?).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-    Ok(connection.and(trusted)?)
+    Ok(connection?)
+}
+
+/// Windows allows one port for each name of a server, and connects to no address of this machine but 127.0.0.1 and ::1.
+/// It reads names like `0--1.ipv6-literal.net` as ::1 without DNS, so each machine gets its own way to write the zeros.
+fn server(machine: &str) -> String {
+    let number = machine.bytes().fold(5381u32, |number, byte| number.wrapping_mul(33) ^ u32::from(byte));
+    let part = |at: u32| format!("{:01$x}", u8::from(at == 7), 1 + (number >> (2 * at) & 3) as usize);
+    (0..8).map(part).collect::<Vec<_>>().join("-") + ".ipv6-literal.net"
 }
 
 fn share(machine: &str) -> String {
-    format!(r"\\{machine}.localhost\{machine}")
+    format!(r"\\{}\{machine}", server(machine))
 }
 
 /// Counts it as the local network, so that Windows opens documents and programs from it without a warning. Writing
@@ -119,7 +129,7 @@ fn trust(machine: &str, change: SZM_FLAGS) -> io::Result<()> {
     let mut manager: *mut *const SecurityManager = null_mut();
     unsafe {
         check(CoInternetCreateSecurityManager(null_mut(), (&raw mut manager).cast(), 0) as u32)?;
-        let name = wide(&format!("file://{machine}.localhost"));
+        let name = wide(&format!("file://{}", server(machine)));
         let result = ((**manager).set_zone_mapping)(manager.cast(), URLZONE_INTRANET as u32, name.as_ptr(), change);
         ((**manager).release)(manager.cast());
         check(result as u32)

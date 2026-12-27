@@ -103,17 +103,18 @@ Copy text or a picture on one and paste it on the other. Pictures can be about 8
 reach files on
 ```
 
-Run it as yourself where you want to see the other machines. Each one that lets you [`read`](#who-may-do-what) becomes a network drive with its name: under This PC in File Explorer, under Locations in Finder. Open, edit, copy, rename and delete there as usual. Machines whose name ends in `-admin` are left out. Run `reach files` to see the setting or `reach files off` to remove the drives. It starts off. File Explorer needs Windows 11 24H2 or later.
+Run it as yourself where you want to see the other machines. Each one that lets you [`read`](#who-may-do-what) becomes a network drive with its name: under This PC in File Explorer, under Locations in Finder. Open, edit, copy, rename and delete there as usual. Changing anything also needs `write`. Machines whose name ends in `-admin` are left out. Run `reach files` to see the setting or `reach files off` to remove the drives. It starts off. File Explorer needs Windows 11 24H2 or later.
 
-If you may read everything, the drive has `Home` and the disks: `C`, `D` and so on for Windows, `Disk` for a Mac or Linux. Otherwise it has the folders of your groups.
+If you may read everything, the drive has the disks: `C`, `D` and so on for Windows, `Disk` for a Mac or Linux. File Explorer opens it in the home folder there. Otherwise the drive has the folders of your groups.
 
-- **Deleting is final.** Nothing goes to the Recycle Bin or the Trash.
-- **Many small files** are much faster with [`reach copy`](#copy-files-and-folders). Big files are as fast here.
-- **When the other machine is away**, a copy waits about 15 seconds for it and then goes on. After that programs get an error. File Explorer works again once the machine is back. On a Mac the drive disappears until then.
-- **Links** open what they lead to. What is in there can only be deleted in its real folder, so deleting a folder never takes what its links lead to.
+- **Deleting is final.** Nothing goes to the Recycle Bin or the Trash. A delete that isn't allowed looks as if it worked, but the file is still there and comes back with a refresh.
+- **Many small files** are much faster with [`reach copy`](#copy-files-and-folders). Over a USB 2 cable, big files are as fast here.
+- **When the cable or the other machine goes away**, a copy goes on over whatever comes back within about 15 seconds, without asking. After that programs get an error. File Explorer works again once the machine is back. On a Mac the drive disappears until then.
+- **Links** open what they lead to. One that leads to nothing, out of your folders or back to a folder it is in looks empty. What is behind a link can only be deleted in its real folder, so deleting a folder never takes what its links lead to.
+- **The same file on two machines.** Nobody is warned when both change it at once.
 - **Names** with any of `" * / : < > ? \ |` in them are missing from the drive.
-
-In [`ask` mode](#when-you-are-asked) someone who deletes without your yes sees the file disappear, but it's still there and comes back with a refresh.
+- **`.DS_Store` and `Thumbs.db`** are never written there, not even as part of a folder you copy.
+- **After you eject a drive**, `reach files off` and `reach files on` bring it back.
 
 ## Use the screen
 
@@ -259,7 +260,7 @@ The times apply if you don't answer.
 - **Commands and changes.** In `ask` mode the machine doing the work asks before starting a command, terminal or job, writing or editing a file, receiving a copy, starting a sync, connecting to a port or opening a reverse port. Reading and searching need no answer.
 - **Changes in File Explorer or Finder.** In `ask` mode reach asks before the first one and refuses after 20 seconds. A yes holds until 10 minutes pass without a change, a no for a minute.
 
-In `ask` mode, **Allow all for 15 minutes** on a command or change also covers the screen for that machine. The cable question stays separate. On Windows the admin instance offers only Yes and No.
+In `ask` mode, **Allow all for 15 minutes** on a command or change also covers the screen and File Explorer or Finder for that machine. The cable question stays separate. On Windows the admin instance offers only Yes and No.
 
 Only `ask` holds back a machine with `run`. In the other modes it could change the mode itself.
 
@@ -314,7 +315,7 @@ Changes to rights apply from the next request. For `port`, `listen` or `cable`, 
 
 ## The log
 
-Look in `reach.log` in the [settings folder](#settings) of the machine doing the work. Each incoming request gets a line with the time, machine name and what it asked for, even if refused. Changes in File Explorer or Finder get one line per folder. This can include command lines, paths and search terms. The log leaves out the contents of copied files.
+Look in `reach.log` in the [settings folder](#settings) of the machine doing the work. Each incoming request gets a line with the time, machine name and what it asked for, even if refused. Only the short checks whether this machine is there get none. In File Explorer or Finder, changes get a line each time their kind or folder changes. Files that are only read there aren't listed. This can include command lines, paths and search terms. The log leaves out the contents of copied files.
 
 The log also shows pairing, startup and changes of connection. For USB problems check the Windows admin log for `cable:` lines. Once the log passes 5 MiB, reach moves it to `reach.old.log` on the next entry.
 
@@ -324,7 +325,7 @@ To update, repeat [Install](README.md#install) with the new download, on both ma
 
 Run `reach uninstall` as yourself and approve the administrator request. It stops both instances and removes the installed program and its startup entries. Windows also removes the firewall rule and restores the usual USB driver. Wait for the Windows message that removal is complete.
 
-**Keys and settings stay in both folders**, so a later install can use the same pairings.
+**Keys and settings stay in both folders**, so a later install can use the same pairings. Only `reach files` goes back to off.
 
 ## Linux
 
@@ -337,7 +338,7 @@ Run the [Linux build](https://github.com/Bug-Finderr/reach/releases) in a normal
 
 For a separate [admin instance](#the-admin-instance), keep `sudo ./reach-linux-x86_64 --system serve` running too.
 
-Linux has no installer, uninstaller, clipboard sharing or screen glow. It can't show other machines in its file manager, but they can show its files. It can't show questions, so the [mode table](#when-you-are-asked) applies as if nobody answered. In `ask` mode reach refuses screen use, commands, changes and connections. A copy can still move to the network.
+Linux has no installer, uninstaller, clipboard sharing or screen glow. It can't show other machines in its file manager, but they can show its files. A shared folder that others may write to then gets a hidden `.smb-streams` folder, for what a Mac or Windows keeps next to a file. It can't show questions, so the [mode table](#when-you-are-asked) applies as if nobody answered. In `ask` mode reach refuses screen use, commands, changes and connections. A copy can still move to the network.
 
 ## Common problems
 

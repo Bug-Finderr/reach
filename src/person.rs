@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use crate::{
     config::{Mode, Scope},
@@ -185,18 +185,26 @@ impl Person {
 
     /// An answer holds for as long as the use goes on.
     async fn allows_use(&self, id: Id, about: About, mode: Mode, question: Question) -> Result<()> {
-        // Also with a yes at hand: no machine may click on an open question.
-        let _one = self.asking.lock().await;
-        if self.known(id, About::Everything, mode) == Some(true) {
-            return Ok(());
-        }
-        match self.known(id, about, mode) {
-            Some(true) => {
-                self.remember(id, about, mode, true, IDLE);
-                return Ok(());
+        let known = || {
+            if self.known(id, About::Everything, mode) == Some(true) {
+                return Some(Ok(()));
             }
-            Some(false) => bail!("not allowed: the person at this machine said no a moment ago"),
-            None => {}
+            Some(if self.known(id, about, mode)? {
+                self.remember(id, about, mode, true, IDLE);
+                Ok(())
+            } else {
+                Err(anyhow!("not allowed: the person at this machine said no a moment ago"))
+            })
+        };
+        // The screen waits also with a yes at hand: no machine may click on an open question.
+        if about == About::Files
+            && let Some(answer) = known()
+        {
+            return answer;
+        }
+        let _one = self.asking.lock().await;
+        if let Some(answer) = known() {
+            return answer;
         }
         let answer = self.ask(question).await;
         self.remember(id, about, mode, answer.is_ok(), if answer.is_ok() { IDLE } else { HOLD });
