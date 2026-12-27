@@ -202,7 +202,7 @@ fn scan(root: &Path, all: bool) -> Result<(Vec<Entry>, Vec<String>)> {
         bail!("{} is not a file or folder", root.display());
     }
     if is_private(root) {
-        bail!("{} holds reach's own keys and rights", root.display());
+        bail!("{} holds reach's own keys and rights, or is another machine", root.display());
     }
     let look = |full: &Path| -> Result<Entry> {
         // Not `DirEntry::metadata`: on Windows that is old for a file that is open or has a second name.
@@ -545,7 +545,8 @@ fn plan(
         }
         match entry.what {
             What::Folder if is_private(&path) => {
-                plan.copied.problems.push(format!("{}: holds reach's own keys and rights", path.display()));
+                let why = "holds reach's own keys and rights, or is another machine";
+                plan.copied.problems.push(format!("{}: {why}", path.display()));
             }
             What::Folder => {
                 // Through a link, the copy would land outside the folder that was checked.

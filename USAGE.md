@@ -105,15 +105,17 @@ reach files on
 
 Run it as yourself where you want to see the other machines. Each one that lets you [`read`](#who-may-do-what) becomes a network drive with its name: under This PC in File Explorer, under Locations in Finder. Open, edit, copy, rename and delete there as usual. Changing anything also needs `write`. Machines whose name ends in `-admin` are left out. Run `reach files` to see the setting or `reach files off` to remove the drives. It starts off. File Explorer needs Windows 11 24H2 or later.
 
-If you may read everything, the drive has the disks: `C`, `D` and so on for Windows, `Disk` for a Mac or Linux. File Explorer opens it in the home folder there. Otherwise the drive has the folders of your groups.
+If you may read everything, the drive has the disks: `C`, `D` and so on for Windows, `Disk` for a Mac or Linux. A PC's own network drives are left out. Otherwise the drive has the folders of your groups.
 
 - **Deleting is final.** Nothing goes to the Recycle Bin or the Trash. A delete that isn't allowed looks as if it worked, but the file is still there and comes back with a refresh.
 - **Many small files** are much faster with [`reach copy`](#copy-files-and-folders). Over a USB 2 cable, big files are as fast here.
 - **When the cable or the other machine goes away**, a copy goes on over whatever comes back within about 15 seconds, without asking. After that programs get an error. File Explorer works again once the machine is back. On a Mac the drive disappears until then.
 - **Links** open what they lead to. One that leads to nothing, out of your folders or back to a folder it is in looks empty. What is behind a link can only be deleted in its real folder, so deleting a folder never takes what its links lead to.
 - **The same file on two machines.** Nobody is warned when both change it at once.
-- **Names** with any of `" * / : < > ? \ |` in them are missing from the drive.
-- **`.DS_Store` and `Thumbs.db`** are never written there, not even as part of a folder you copy.
+- **Names** with any of `" * / : < > ? \ |` in them are missing from the drive. So are the `Icon` file of a Mac folder and, on Windows, names like `con` or `aux`. A folder that holds one looks empty and can only be deleted on its own machine.
+- **If you may write in some folders only**, you can't move or rename links there, or folders with links in them.
+- **`.DS_Store` and `Thumbs.db`** from Finder and File Explorer are thrown away.
+- **Free space** is that of a Mac's or Linux machine's main disk. Something bigger that should go to another disk there needs `reach copy`.
 - **After you eject a drive**, `reach files off` and `reach files on` bring it back.
 
 ## Use the screen
@@ -311,7 +313,7 @@ files = false
 - To turn off USB setup on Windows, set `cable = false` in `%ProgramData%\reach\config.toml`.
 - `mode`, `clipboard` and `files` store what you set with the commands of those names. Add [your own groups](#make-your-own-group) as `[groups.name]` sections.
 
-Changes to rights apply from the next request. For `port`, `listen` or `cable`, run `reach install` again or restart a foreground `reach serve`.
+Changes to rights apply from the next request, and within 10 seconds to a drive that is open. For `port`, `listen` or `cable`, run `reach install` again or restart a foreground `reach serve`.
 
 ## The log
 
@@ -338,7 +340,7 @@ Run the [Linux build](https://github.com/Bug-Finderr/reach/releases) in a normal
 
 For a separate [admin instance](#the-admin-instance), keep `sudo ./reach-linux-x86_64 --system serve` running too.
 
-Linux has no installer, uninstaller, clipboard sharing or screen glow. It can't show other machines in its file manager, but they can show its files. A shared folder that others may write to then gets a hidden `.smb-streams` folder, for what a Mac or Windows keeps next to a file. It can't show questions, so the [mode table](#when-you-are-asked) applies as if nobody answered. In `ask` mode reach refuses screen use, commands, changes and connections. A copy can still move to the network.
+Linux has no installer, uninstaller, clipboard sharing or screen glow. It can't show other machines in its file manager, but they can show its files. If the other machine may write in any of them, each shared folder then gets a hidden `.smb-streams` folder, for what a Mac or Windows keeps next to a file. It can't show questions, so the [mode table](#when-you-are-asked) applies as if nobody answered. In `ask` mode reach refuses screen use, commands, changes and connections. A copy can still move to the network.
 
 ## Common problems
 

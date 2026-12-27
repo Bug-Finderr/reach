@@ -284,7 +284,13 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
             // What the system here remembers of the drives would stay otherwise.
             #[cfg(any(windows, target_os = "macos"))]
             {
-                let _ = local::ask::<bool>(scope, &Local::Files { on: Some(false) }).await;
+                let off = local::ask::<bool>(scope, &Local::Files { on: Some(false) }).await;
+                if off.is_err()
+                    && let Ok(mut config) = scope.load()
+                {
+                    config.files = false;
+                    let _ = scope.save(&config);
+                }
                 explorer::hide_all(scope).await;
             }
             install::uninstall()?;

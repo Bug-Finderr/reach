@@ -58,7 +58,7 @@ pub fn check_system() -> Result<()> {
     Ok(())
 }
 
-/// Connecting again replaces an old connection of the same name.
+/// Shows it to the person. Connecting again replaces an old connection of the same name.
 pub fn connect(machine: &str, port: u16, password: &str) -> Result<()> {
     let share = share(machine);
     let (mut remote, mut user, mut password, mut domain) = (wide(&share), wide(USER), wide(password), [0]);
@@ -93,13 +93,8 @@ pub fn connect(machine: &str, port: u16, password: &str) -> Result<()> {
         ERROR_SESSION_CREDENTIAL_CONFLICT => bail!("a program still has a file of {machine} open: close it first"),
         code => check(code)?,
     }
-    Ok(trust(machine, SZM_CREATE)?)
-}
-
-/// Shows it to the person, from the folder `start` on.
-pub fn show(machine: &str, start: &str) -> Result<()> {
-    let target = format!(r"{}\{start}", share(machine));
-    Ok(fs::write(shortcut(machine)?, shortcut_to(target.trim_end_matches('\\')))?)
+    trust(machine, SZM_CREATE)?;
+    Ok(fs::write(shortcut(machine)?, shortcut_to(&share))?)
 }
 
 pub fn disconnect(machine: &str) -> Result<()> {

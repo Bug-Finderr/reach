@@ -57,6 +57,9 @@ struct Invite {
     made: Instant,
 }
 
+/// What a machine that is not paired gets to hear.
+pub const STRANGER: &str = "this machine does not know you: pair first";
+
 pub struct Node {
     pub scope: Scope,
     /// Another number after each start.
@@ -78,6 +81,8 @@ pub struct Node {
     listeners: Mutex<HashMap<(Id, u64), Weak<TcpListener>>>,
     /// Tells `explorer` to look again at what to show.
     pub show_changed: Notify,
+    /// Set by `files off`, which can be over before the machines were hidden.
+    pub hides: AtomicBool,
     /// What `sync` brought here, by the folder there and the one here, to remove it once it is gone there.
     mirrored: Mutex<HashMap<(Id, String, PathBuf), files::Known>>,
 }
@@ -113,6 +118,7 @@ impl Node {
             jobs: Jobs::default(),
             listeners: Default::default(),
             show_changed: Notify::new(),
+            hides: AtomicBool::new(false),
             mirrored: Mutex::default(),
         });
         tokio::spawn(node.clone().accept(listener));
@@ -143,7 +149,7 @@ impl Node {
         let mut changes = self.changed.subscribe();
         let config = self.scope.load()?;
         let Some((name, peer)) = config.peer(id) else {
-            return reply::<(), _>(&mut connection.w, Err("this machine does not know you: pair first")).await;
+            return reply::<(), _>(&mut connection.w, Err(STRANGER)).await;
         };
         self.learn(id, hello.hosts);
         let key = (id, hello.stream);
@@ -534,6 +540,7 @@ impl Node {
                     if on {
                         crate::explorer::check_system()?;
                     }
+                    self.hides.fetch_or(!on, Ordering::Relaxed);
                     self.change(|c| Ok(std::mem::replace(&mut c.files, on))).map(|_| on)
                 };
                 reply(w, on.map_or_else(|| Ok(self.scope.load()?.files), set)).await
@@ -768,7 +775,7 @@ async fn relay(from: &mut Reader, to: &mut Writer) -> Result<()> {
     }
 }
 
-async fn connect(host: &str, port: u16, stream: &mut Stream) -> Result<()> {
+pub async fn connect(host: &str, port: u16, stream: &mut Stream) -> Result<()> {
     let tcp = timeout(ANSWER_TIMEOUT, TcpStream::connect((host, port))).await;
     let tcp = tcp.map_err(Into::into).flatten().with_context(|| format!("cannot reach {host}:{port}"));
     reply(&mut stream.w, tcp.as_ref().map(drop)).await?;

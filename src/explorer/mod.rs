@@ -19,7 +19,7 @@ use tokio::{
 use crate::{
     config::{Right, Scope},
     net,
-    node::{Node, SECOND, blocking, pipe_tcp},
+    node::{Node, SECOND, STRANGER, blocking, one_line, pipe_tcp},
     wire::{Request, answer, send_json},
 };
 
@@ -42,8 +42,6 @@ struct Drive {
 struct Heard {
     /// Why a connection to the other machine failed since the last look.
     failed: Mutex<Option<String>>,
-    /// The home folder there.
-    start: Mutex<String>,
     is_shown: AtomicBool,
 }
 
@@ -58,26 +56,26 @@ pub async fn keep(node: Arc<Node>) {
             // The files of an administrator are not for looking around.
             let shown = |name: &String| config.files && !name.ends_with("-admin");
             let wanted: Vec<_> = config.peers.into_keys().filter(shown).collect();
-            for (name, _still_there) in drives.extract_if(|name, _| !wanted.contains(name)) {
+            let all = node.hides.swap(false, Ordering::Relaxed);
+            for (name, _still_there) in drives.extract_if(|name, _| all || !wanted.contains(name)) {
                 hide(name).await;
             }
             for name in wanted {
-                let shown = drives.get(&name);
-                if shown.is_some_and(|drive| drive.heard.failed.lock().unwrap().take().is_none()) {
+                if drives.get(&name).is_some_and(|drive| drive.heard.failed.lock().unwrap().take().is_none()) {
                     continue;
                 }
-                let is_shown = shown.is_some();
                 let found = node.find(&name).await;
                 let reads = found.as_ref().is_ok_and(|found| found.info.can.contains(&Right::Read));
-                // Without an answer, Windows connects again by itself, and tells programs until then. macOS lets them
-                // hang.
-                let gone = !reads && (found.is_ok() || cfg!(target_os = "macos"));
+                let knows = found.as_ref().map_or_else(|e| !format!("{e:#}").contains(STRANGER), |_| true);
+                // Windows connects again by itself, and tells programs until then. macOS lets them hang for a minute.
+                let gone = found.is_ok() && !reads || !knows || cfg!(target_os = "macos");
                 if gone && let Some(mut drive) = drives.remove(&name) {
                     drive.carrying.shutdown().await;
-                    hide(name).await;
-                    // It may be back already.
+                    hide(name.clone()).await;
+                    // The other machine may be back in a moment.
                     node.show_changed.notify_one();
-                } else if reads && !is_shown {
+                }
+                if reads && !drives.contains_key(&name) {
                     match connect(&node, &name).await {
                         Ok(drive) => {
                             said.remove(&name);
@@ -85,7 +83,7 @@ pub async fn keep(node: Arc<Node>) {
                         }
                         // It is tried again and again.
                         Err(e) => {
-                            let now = format!("{name}  cannot show its files: {e:#}");
+                            let now = format!("{name}  cannot show its files: {}", one_line(&format!("{e:#}")));
                             if said.insert(name, now.clone()).as_ref() != Some(&now) {
                                 node.scope.log(&now);
                             }
@@ -129,8 +127,7 @@ async fn connect(node: &Arc<Node>, name: &str) -> Result<Drive> {
                     // Programs here hang for as long as this waits for the other machine.
                     let (mut stream, ..) = node.open(&machine, None, 15 * SECOND).await?;
                     send_json(&mut stream.w, &*request).await?;
-                    let start = answer(&mut stream.r).await?;
-                    *tell.start.lock().unwrap() = start;
+                    answer::<()>(&mut stream.r).await?;
                     pipe_tcp(tcp, &mut stream).await
                 };
                 if let Err(e) = carried.await {
@@ -148,8 +145,6 @@ async fn connect(node: &Arc<Node>, name: &str) -> Result<Drive> {
         // The other machine knows more than the system here.
         return Err(heard.failed.lock().unwrap().take().map_or(e, |why| anyhow!(why)));
     }
-    #[cfg(windows)]
-    os::show(name, &heard.start.lock().unwrap())?;
     heard.is_shown.store(true, Ordering::Relaxed);
     Ok(Drive { heard, carrying })
 }

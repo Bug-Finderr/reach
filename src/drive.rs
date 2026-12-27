@@ -2,6 +2,7 @@
 //! travels inside a stream.
 
 use std::{
+    fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
@@ -19,12 +20,12 @@ use smb_server::{
     LocalFsBackend, OpenAction, OpenIntent, OpenOptions, Share, ShareBackend, SmbError, SmbPath, SmbResult, SmbServer,
     StreamInfo, StreamName, VolumeInfo,
 };
-use tokio::{net::TcpStream, sync::mpsc, time::sleep};
+use tokio::{sync::mpsc, time::sleep};
 
 use crate::{
-    config::{Access, Right, Scope, holds_private, home},
+    config::{Access, Right, Scope, holds_private},
     net::Id,
-    node::{blocking, one_line, pipe_tcp},
+    node::{blocking, connect, one_line},
     person::Person,
     run::Stop,
     wire::{Stream, reply},
@@ -34,7 +35,7 @@ use crate::{
 pub const USER: &str = "reach";
 /// What Finder and File Explorer write into every folder that someone looks at. It is thrown away.
 const CLUTTER: [&str; 2] = [".DS_Store", "Thumbs.db"];
-/// How long an open file is written to before its rights are checked again.
+/// How long a change of rights or mode takes to reach files that are open.
 const RECHECK: Duration = Duration::from_secs(10);
 
 /// The machine that looks at the files here.
@@ -65,22 +66,31 @@ impl Guest {
 
 /// Serves one connection of the caller's system, for a drive with the name `share`.
 pub async fn serve(guest: Guest, share: &str, password: &str, stream: &mut Stream) -> Result<()> {
-    let writes = guest.access()?.check(Right::Write).is_ok();
+    let before = guest.access()?;
+    let writes = before.check(Right::Write).is_ok();
     let access = if writes { smb_server::Access::ReadWrite } else { smb_server::Access::Read };
     let drive = match Drive::new(guest, writes).await {
-        Ok(drive) => Shared(Arc::new(drive)),
+        Ok(drive) => Arc::new(drive),
         Err(e) => return reply::<(), _>(&mut stream.w, Err(e)).await,
     };
-    let start = drive.0.home().unwrap_or_default();
+    let changed = async {
+        let same = |now: Access| [Right::Read, Right::Write].iter().all(|r| now.folders(*r).eq(before.folders(*r)));
+        while drive.guest.access().map_or(true, same) {
+            sleep(RECHECK).await;
+        }
+    };
     // With leases, the other system would keep what it has read and miss what changes here.
-    let share = Share::new(share, drive).user(USER, access).leases(false).durable_handles(false);
+    let share = Share::new(share, Shared(drive.clone())).user(USER, access).leases(false).durable_handles(false);
     let server = SmbServer::builder().listen(([127, 0, 0, 1], 0).into()).user(USER, password).share(share).build()?;
     let at = server.bind().await?;
     let stop = server.shutdown_handle();
     let _stop = Stop(Some(move || stop.shutdown()));
     tokio::spawn(server.serve());
-    reply(&mut stream.w, anyhow::Ok(start)).await?;
-    pipe_tcp(TcpStream::connect(at).await?, stream).await
+    tokio::select! {
+        done = connect("127.0.0.1", at.port(), stream) => done,
+        // The caller's system connects again, with the new ones.
+        () = changed => Ok(()),
+    }
 }
 
 /// A folder at the top of the drive.
@@ -183,6 +193,12 @@ fn is_link(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|there| there.is_symlink())
 }
 
+/// Also if it cannot tell.
+fn holds_link(path: &Path) -> bool {
+    let inside = |path| fs::read_dir(path).map_or(true, |all| all.flatten().any(|entry| holds_link(&entry.path())));
+    is_link(path) || path.is_dir() && inside(path)
+}
+
 fn is_clutter(path: &SmbPath) -> bool {
     path.file_name().is_some_and(|name| CLUTTER.contains(&name))
 }
@@ -209,14 +225,6 @@ impl Drive {
         bail!("none of your folders is there")
     }
 
-    /// Where the home folder of this machine's person is in the drive.
-    fn home(&self) -> Option<String> {
-        let home = home().ok()?.canonicalize().ok()?;
-        let places = self.places.lock().unwrap();
-        let (place, inner) = places.iter().find_map(|place| Some((place, within(&place.real, &home)?)))?;
-        Some(format!(r"{}\{}", place.name, inner.display_backslash()))
-    }
-
     /// None for the top. `follow` says whether to go on to where the last name leads, if that is a link.
     fn find(&self, path: &SmbPath, follow: bool) -> SmbResult<Option<Found>> {
         let Some((first, rest)) = path.components().split_first() else { return Ok(None) };
@@ -228,6 +236,10 @@ impl Drive {
         for name in rest {
             if back {
                 return Err(SmbError::PathNotFound);
+            }
+            // Windows leaves these out of a path, but the library opens the name as it is.
+            if cfg!(windows) && name.ends_with(['.', ' ']) {
+                return Err(SmbError::AccessDenied);
             }
             full.push(name);
             (link, through) = (is_link(&full), link || through);
@@ -286,10 +298,13 @@ impl Shared {
                 let files = place.files().await?;
                 files.open(&SmbPath::root(), OpenOptions::default()).await?.0.stat().await
             };
-            // One that is gone must not hide the others.
-            if let Ok(mut info) = look.await {
-                (info.name, info.file_index) = (place.name.clone(), salted(info.file_index, place.salt));
-                top.inside.push(DirEntry { info });
+            match look.await {
+                Ok(mut info) => {
+                    (info.name, info.file_index) = (place.name.clone(), salted(info.file_index, place.salt));
+                    top.inside.push(DirEntry { info });
+                }
+                // A disk that comes back has to be opened anew.
+                Err(_) => *place.files.lock().unwrap() = Weak::new(),
             }
         }
         Ok(top)
@@ -358,7 +373,7 @@ impl ShareBackend for Shared {
         }
         let files = place.files().await?;
         let (handle, action) = files.open(inner, opts).await?;
-        Ok((Box::new(Opened::new(handle, files, drive, path, &found, makes)), action))
+        Ok((Box::new(Opened::new(handle, files, place.salt, drive, path, &found, makes)), action))
     }
 
     async fn unlink(&self, path: &SmbPath) -> SmbResult<()> {
@@ -375,6 +390,14 @@ impl ShareBackend for Shared {
 
     async fn rename(&self, from: &SmbPath, to: &SmbPath, replace_if_exists: bool) -> SmbResult<()> {
         let (source, target) = (self.0.movable(from)?, self.0.movable(to)?);
+        // A Mac deletes a file that is open under such a name later, which `delete` refuses.
+        let deletes = source.through && to.file_name().is_some_and(|name| name.starts_with(".smbdelete"));
+        let (free, moved) = (self.0.guest.access().is_ok_and(|a| a.everywhere(Right::Write)), source.full.clone());
+        // A link could be put in place between the check of another path and its use.
+        let linked = !free && blocking(move || Ok(holds_link(&moved))).await.unwrap_or(true);
+        if deletes || linked {
+            return Err(SmbError::AccessDenied);
+        }
         let (place, from) = source.at.ok_or(SmbError::AccessDenied)?;
         let (other, to) = target.at.ok_or(SmbError::AccessDenied)?;
         if place.real != other.real {
@@ -436,20 +459,21 @@ impl ShareBackend for Shared {
             drive.guest.may(Right::Write, &found.full)?;
         }
         let files = place.files().await?;
-        // Those of exFAT and FAT32 have none.
+        // Those of exFAT and FAT32 have none, which is no reason to refuse a file. But a resource fork is a part of it.
         let has_streams = files.capabilities().named_streams;
-        if (makes || opts.write) && (is_clutter(path) || !has_streams) {
+        let drops = is_clutter(path) || !has_streams && stream.as_str() != "AFP_Resource";
+        if drops && (makes || opts.write) {
             return Ok((Box::new(Made::forgetful(path)), OpenAction::Created));
         }
         if !has_streams {
-            return Err(SmbError::NotFound);
+            return Err(if makes { SmbError::NotSupported } else { SmbError::NotFound });
         }
         if makes {
             drive.change(&describe("write", &found.full)).await?;
         }
         let (file, _) = files.open(inner, OpenOptions::default()).await?;
         let (handle, action) = files.open_stream(file, inner, stream, opts).await?;
-        Ok((Box::new(Opened::new(handle, files, drive, path, &found, makes)), action))
+        Ok((Box::new(Opened::new(handle, files, place.salt, drive, path, &found, makes)), action))
     }
 
     async fn remove_stream(&self, path: &SmbPath, file_index: u64, stream: &StreamName) -> SmbResult<()> {
@@ -563,6 +587,7 @@ impl Opened {
     fn new(
         inner: Box<dyn Handle>,
         files: Arc<LocalFsBackend>,
+        salt: u64,
         drive: &Arc<Drive>,
         path: &SmbPath,
         found: &Found,
@@ -574,7 +599,7 @@ impl Opened {
             drive: drive.clone(),
             path: path.clone(),
             full: found.full.clone(),
-            salt: found.at.as_ref().map_or(0, |(place, _)| place.salt),
+            salt,
             linked: found.link || found.through,
             allowed: Mutex::new(allowed.then(Instant::now)),
         }
@@ -583,7 +608,6 @@ impl Opened {
     async fn change(&self) -> SmbResult<()> {
         let before = *self.allowed.lock().unwrap();
         if before.is_none_or(|at| at.elapsed() > RECHECK) {
-            self.drive.guest.may(Right::Write, &self.full)?;
             let what = describe("write", &self.full);
             if before.is_none() {
                 self.drive.change(&what).await?;

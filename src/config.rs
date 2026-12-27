@@ -131,21 +131,25 @@ impl Access {
         Ok(())
     }
 
+    /// Those of each group that gives the right. No folders in a group stand for all.
+    pub fn folders(&self, right: Right) -> impl Iterator<Item = &Vec<PathBuf>> {
+        self.groups.iter().filter(move |g| g.can.contains(&right)).map(|g| &g.folders)
+    }
+
     pub fn everywhere(&self, right: Right) -> bool {
-        self.groups.iter().any(|g| g.can.contains(&right) && g.folders.is_empty())
+        self.folders(right).any(Vec::is_empty)
     }
 
     /// The folders to start from when looking around, by name.
     pub fn places(&self) -> Result<Vec<(String, PathBuf)>> {
         if self.everywhere(Right::Read) {
-            let disks = ('A'..='Z').map(|letter| (letter.to_string(), PathBuf::from(format!(r"{letter}:\"))));
-            return Ok(match cfg!(windows) {
-                true => disks.filter(|(_, root)| root.is_dir()).collect(),
-                false => vec![("Disk".into(), "/".into())],
-            });
+            #[cfg(unix)]
+            return Ok(vec![("Disk".into(), "/".into())]);
+            #[cfg(windows)]
+            return Ok(disks().map(|letter| (letter.into(), format!(r"{letter}:\").into())).collect());
         }
         let mut all = BTreeMap::new();
-        for folder in self.groups.iter().filter(|g| g.can.contains(&Right::Read)).flat_map(|g| &g.folders) {
+        for folder in self.folders(Right::Read).flatten() {
             let folder = expand(&folder.to_string_lossy())?;
             let name = folder.file_name().map_or("Disk".into(), |name| name.to_string_lossy().into_owned());
             let numbered = (2..).map(|n| format!("{name} {n}"));
@@ -179,11 +183,21 @@ impl Access {
         let inside = |folder: &PathBuf| {
             expand(&folder.to_string_lossy()).is_ok_and(|f| f.canonicalize().is_ok_and(|f| real.starts_with(f)))
         };
-        if !self.groups.iter().any(|g| g.can.contains(&right) && g.folders.iter().any(inside)) {
+        if !self.folders(right).flatten().any(inside) {
             bail!("not allowed: {} is outside your folders", path.display());
         }
         Ok(real)
     }
+}
+
+/// Without network drives: one whose server is away takes 20 seconds to say so.
+#[cfg(windows)]
+fn disks() -> impl Iterator<Item = char> {
+    use windows_sys::Win32::{Storage::FileSystem::GetDriveTypeW, System::WindowsProgramming::DRIVE_REMOTE};
+    ('A'..='Z').filter(|letter| {
+        let root = format!(r"{letter}:\");
+        unsafe { GetDriveTypeW(crate::wide(&root).as_ptr()) != DRIVE_REMOTE && Path::new(&root).is_dir() }
+    })
 }
 
 /// Whether a path is inside the folder of any reach instance, of any person. The key in there would let a reader pose
