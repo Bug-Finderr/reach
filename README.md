@@ -142,8 +142,8 @@ Only `ask` holds back a machine that may `run` commands. In the other modes such
 
 ## Tested on
 
-- Windows 11 and a MacBook Air (M4) with macOS 15.7, both ways, over a USB 2 cable and over Wi-Fi. The link came back by itself after a replug and after the Mac slept or restarted, and moved to Wi-Fi when the cable stopped working. Commands and copies also worked both ways on a USB-A to USB-C cable.
-- Not tried on a real machine: a PC that sleeps or restarts, Windows 10, Intel Macs, macOS 26 and faster cables.
+- Windows 11 and a MacBook Air (M4) with macOS 15.7 and 27.3, both ways, over a USB 2 cable and over Wi-Fi. The link came back by itself after a replug and after the Mac slept or restarted, and moved to Wi-Fi when the cable stopped working. Commands and copies also worked both ways on a USB-A to USB-C cable. That a copy goes on over the network was tried by cutting a stand-in for the cable, not yet by pulling the real one.
+- Not tried on a real machine: a PC that sleeps or restarts, Windows 10, Intel Macs and faster cables.
 - GitHub also runs the automated tests on Windows, macOS (Apple silicon and Intel) and Linux for every change.
 - On Linux, `install` and the questions do not work yet, so `ask` mode refuses everything it would ask about: take `reach-linux-x86_64` from the [releases](https://github.com/Bug-Finderr/reach/releases) and keep `reach serve` running yourself.
 
