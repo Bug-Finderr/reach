@@ -265,13 +265,11 @@ pub async fn send_tree(root: PathBuf, all: bool, r: &mut Reader, w: &mut Writer)
     // The receiver reports these, since it may be the one that asked.
     send(w, Kind::Eof, &serde_json::to_vec(&problems)?).await?;
     w.flush().await?;
-    while !all {
+    let mut answered = all;
+    while !answered {
         let (root, names): (_, Vec<String>) = (root.clone(), answer(r).await?);
-        let last = names.len() < ENTRIES_PER_MESSAGE;
+        answered = names.len() < ENTRIES_PER_MESSAGE;
         reply(w, spawn_blocking(move || still_there(&root, names)).await?).await?;
-        if last {
-            break;
-        }
     }
     let wanted: Vec<u32> = answer(r).await?;
 
