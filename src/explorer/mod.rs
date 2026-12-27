@@ -34,6 +34,8 @@ pub use os::shows;
 
 struct Drive {
     heard: Arc<Heard>,
+    /// Whether the other machine takes changes. A Mac keeps to what that was when it connected.
+    writes: bool,
     /// Takes the connections of the system here, until it is dropped.
     carrying: JoinSet<()>,
 }
@@ -42,7 +44,20 @@ struct Drive {
 struct Heard {
     /// Why a connection to the other machine failed since the last look.
     failed: Mutex<Option<String>>,
+    is_open: AtomicBool,
     is_shown: AtomicBool,
+}
+
+impl Heard {
+    async fn is_back(&self) -> bool {
+        for _ in 0..20 {
+            if self.is_open.load(Ordering::Relaxed) {
+                return true;
+            }
+            sleep(SECOND / 10).await;
+        }
+        false
+    }
 }
 
 /// Shows the machines for as long as the person wants it.
@@ -65,18 +80,23 @@ pub async fn keep(node: Arc<Node>) {
                     continue;
                 }
                 let found = node.find(&name).await;
-                let reads = found.as_ref().is_ok_and(|found| found.info.can.contains(&Right::Read));
+                let can = |right| found.as_ref().is_ok_and(|found| found.info.can.contains(&right));
+                let (reads, writes) = (can(Right::Read), can(Right::Write));
                 let knows = found.as_ref().map_or_else(|e| !format!("{e:#}").contains(STRANGER), |_| true);
-                // Windows connects again by itself, and tells programs until then. macOS lets them hang for a minute.
-                let gone = found.is_ok() && !reads || !knows || cfg!(target_os = "macos");
-                if gone && let Some(mut drive) = drives.remove(&name) {
+                // Windows connects again by itself, and tells programs until then. macOS lets them hang for a minute,
+                // unless it can connect at once.
+                let stays = match drives.get(&name) {
+                    Some(drive) if cfg!(target_os = "macos") => drive.writes == writes && drive.heard.is_back().await,
+                    _ => found.is_err() && knows || reads,
+                };
+                if !stays && let Some(mut drive) = drives.remove(&name) {
                     drive.carrying.shutdown().await;
                     hide(name.clone()).await;
                     // The other machine may be back in a moment.
                     node.show_changed.notify_one();
                 }
                 if reads && !drives.contains_key(&name) {
-                    match connect(&node, &name).await {
+                    match connect(&node, &name, writes).await {
                         Ok(drive) => {
                             said.remove(&name);
                             drives.insert(name, drive);
@@ -107,7 +127,7 @@ async fn hide(name: String) {
     let _ = blocking(move || os::disconnect(&name)).await;
 }
 
-async fn connect(node: &Arc<Node>, name: &str) -> Result<Drive> {
+async fn connect(node: &Arc<Node>, name: &str, writes: bool) -> Result<Drive> {
     let listener = TcpListener::bind((os::HERE, 0)).await?;
     let (port, password) = (listener.local_addr()?.port(), net::secret()?);
     let request = Arc::new(Request::Drive { name: name.into(), password: password.clone() });
@@ -128,9 +148,12 @@ async fn connect(node: &Arc<Node>, name: &str) -> Result<Drive> {
                     let (mut stream, ..) = node.open(&machine, None, 15 * SECOND).await?;
                     send_json(&mut stream.w, &*request).await?;
                     answer::<()>(&mut stream.r).await?;
+                    tell.is_open.store(true, Ordering::Relaxed);
                     pipe_tcp(tcp, &mut stream).await
                 };
-                if let Err(e) = carried.await {
+                let ended = carried.await;
+                tell.is_open.store(false, Ordering::Relaxed);
+                if let Err(e) = ended {
                     *tell.failed.lock().unwrap() = Some(format!("{e:#}"));
                     // Until then, `keep` waits for the system here to say so.
                     if tell.is_shown.load(Ordering::Relaxed) {
@@ -146,5 +169,5 @@ async fn connect(node: &Arc<Node>, name: &str) -> Result<Drive> {
         return Err(heard.failed.lock().unwrap().take().map_or(e, |why| anyhow!(why)));
     }
     heard.is_shown.store(true, Ordering::Relaxed);
-    Ok(Drive { heard, carrying })
+    Ok(Drive { heard, writes, carrying })
 }

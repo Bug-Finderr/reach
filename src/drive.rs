@@ -12,8 +12,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
+use ignore::WalkBuilder;
 use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
 use smb_server::{
     BackendCapabilities, Bytes, DirChange, DirChangeKind, DirEntry, DirWatch, Ea, FileInfo, FileTimes, Handle,
@@ -23,7 +24,7 @@ use smb_server::{
 use tokio::{sync::mpsc, time::sleep};
 
 use crate::{
-    config::{Access, Right, Scope, holds_private},
+    config::{Access, Config, Right, Scope, holds_private, resolve},
     net::Id,
     node::{blocking, connect, one_line},
     person::Person,
@@ -44,18 +45,13 @@ pub struct Guest {
     pub scope: Scope,
     pub id: Id,
     pub name: String,
+    /// When these change, the drive is connected again.
+    pub access: Access,
 }
 
 impl Guest {
-    /// Read again each time, since a drive stays connected for days.
-    fn access(&self) -> Result<Access> {
-        let config = self.scope.load()?;
-        let (_, peer) = config.peer(self.id).context("not paired any more")?;
-        Ok(config.access(self.scope, peer))
-    }
-
     fn may(&self, right: Right, path: &Path) -> SmbResult<()> {
-        let allowed = self.access().and_then(|access| access.path(right, &path.to_string_lossy()));
+        let allowed = self.access.path(right, &path.to_string_lossy());
         allowed.map(drop).map_err(|_| SmbError::AccessDenied)
     }
 
@@ -66,16 +62,19 @@ impl Guest {
 
 /// Serves one connection of the caller's system, for a drive with the name `share`.
 pub async fn serve(guest: Guest, share: &str, password: &str, stream: &mut Stream) -> Result<()> {
-    let before = guest.access()?;
-    let writes = before.check(Right::Write).is_ok();
+    let writes = guest.access.check(Right::Write).is_ok();
     let access = if writes { smb_server::Access::ReadWrite } else { smb_server::Access::Read };
     let drive = match Drive::new(guest, writes).await {
         Ok(drive) => Arc::new(drive),
         Err(e) => return reply::<(), _>(&mut stream.w, Err(e)).await,
     };
     let changed = async {
-        let same = |now: Access| [Right::Read, Right::Write].iter().all(|r| now.folders(*r).eq(before.folders(*r)));
-        while drive.guest.access().map_or(true, same) {
+        let Guest { scope, id, access, .. } = &drive.guest;
+        let same = |config: Config| {
+            let now = config.peer(*id).map(|(_, peer)| config.access(*scope, peer));
+            now.is_some_and(|now| [Right::Read, Right::Write].iter().all(|r| now.folders(*r).eq(access.folders(*r))))
+        };
+        while scope.load().is_ok_and(same) {
             sleep(RECHECK).await;
         }
     };
@@ -143,7 +142,7 @@ impl Place {
 /// Those of `before` can be in use, so they stay.
 fn places(guest: &Guest, before: &[Arc<Place>], writes: bool) -> Result<Vec<Arc<Place>>> {
     let real = |(name, root): (String, PathBuf)| Some((root.canonicalize().ok()?, name, root));
-    let mut all: Vec<_> = guest.access()?.places()?.into_iter().filter_map(real).collect();
+    let mut all: Vec<_> = guest.access.places()?.into_iter().filter_map(real).collect();
     all.sort_by_key(|(real, ..)| real.components().count());
     let mut places = Vec::<Arc<Place>>::new();
     for (real, name, root) in all {
@@ -193,10 +192,13 @@ fn is_link(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|there| there.is_symlink())
 }
 
-/// Also if it cannot tell.
+/// Whether a link is somewhere in it, or it cannot tell.
 fn holds_link(path: &Path) -> bool {
-    let inside = |path| fs::read_dir(path).map_or(true, |all| all.flatten().any(|entry| holds_link(&entry.path())));
-    is_link(path) || path.is_dir() && inside(path)
+    let is = |kind: Option<fs::FileType>| kind.is_none_or(|kind| kind.is_symlink());
+    WalkBuilder::new(path)
+        .standard_filters(false)
+        .build()
+        .any(|entry| entry.map_or(true, |entry| is(entry.file_type())))
 }
 
 fn is_clutter(path: &SmbPath) -> bool {
@@ -231,15 +233,21 @@ impl Drive {
         let places = self.places.lock().unwrap().clone();
         let place = places.iter().find(|place| place.name.eq_ignore_ascii_case(first));
         let place = place.ok_or(if rest.is_empty() { SmbError::NotFound } else { SmbError::PathNotFound })?;
+        // Windows leaves these out of a path, but the library opens the name as it is.
+        if cfg!(windows) && rest.iter().any(|name| name.ends_with(['.', ' '])) {
+            return Err(SmbError::AccessDenied);
+        }
+        let inner = rest.iter().try_fold(SmbPath::root(), |inner, name| inner.join(name))?;
+        // Most paths have no link in them, and one look at the whole is faster than one at each name.
+        let whole = place.root.join(PathBuf::from_iter(rest));
+        if resolve(&whole).is_ok_and(|real| real == place.real.join(PathBuf::from_iter(rest))) {
+            return Ok(Some(Found { full: whole, at: Some((place.clone(), inner)), link: false, through: false }));
+        }
         let (mut full, mut link, mut through, mut back) = (place.root.clone(), false, false, false);
         let mut holders = Vec::new();
         for name in rest {
             if back {
                 return Err(SmbError::PathNotFound);
-            }
-            // Windows leaves these out of a path, but the library opens the name as it is.
-            if cfg!(windows) && name.ends_with(['.', ' ']) {
-                return Err(SmbError::AccessDenied);
             }
             full.push(name);
             (link, through) = (is_link(&full), link || through);
@@ -250,7 +258,6 @@ impl Drive {
             }
         }
         if !link && !through {
-            let inner = rest.iter().try_fold(SmbPath::root(), |inner, name| inner.join(name))?;
             return Ok(Some(Found { full, at: Some((place.clone(), inner)), link, through }));
         }
         let real = if !link || !follow {
@@ -392,9 +399,10 @@ impl ShareBackend for Shared {
         let (source, target) = (self.0.movable(from)?, self.0.movable(to)?);
         // A Mac deletes a file that is open under such a name later, which `delete` refuses.
         let deletes = source.through && to.file_name().is_some_and(|name| name.starts_with(".smbdelete"));
-        let (free, moved) = (self.0.guest.access().is_ok_and(|a| a.everywhere(Right::Write)), source.full.clone());
+        let (free, moved) = (self.0.guest.access.everywhere(Right::Write), source.full.clone());
         // A link could be put in place between the check of another path and its use.
-        let linked = !free && blocking(move || Ok(holds_link(&moved))).await.unwrap_or(true);
+        let looked = blocking(move || Ok(holds_link(&moved)));
+        let linked = !free && (source.link || looked.await.unwrap_or(true));
         if deletes || linked {
             return Err(SmbError::AccessDenied);
         }
@@ -608,6 +616,8 @@ impl Opened {
     async fn change(&self) -> SmbResult<()> {
         let before = *self.allowed.lock().unwrap();
         if before.is_none_or(|at| at.elapsed() > RECHECK) {
+            // `open` does not hear of every kind of change.
+            self.drive.guest.may(Right::Write, &self.full)?;
             let what = describe("write", &self.full);
             if before.is_none() {
                 self.drive.change(&what).await?;

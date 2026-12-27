@@ -112,7 +112,7 @@ If you may read everything, the drive has the disks: `C`, `D` and so on for Wind
 - **When the cable or the other machine goes away**, a copy goes on over whatever comes back within about 15 seconds, without asking. After that programs get an error. File Explorer works again once the machine is back. On a Mac the drive disappears until then.
 - **Links** open what they lead to. One that leads to nothing, out of your folders or back to a folder it is in looks empty. What is behind a link can only be deleted in its real folder, so deleting a folder never takes what its links lead to.
 - **The same file on two machines.** Nobody is warned when both change it at once.
-- **Names** with any of `" * / : < > ? \ |` in them are missing from the drive. So are the `Icon` file of a Mac folder and, on Windows, names like `con` or `aux`. A folder that holds one looks empty and can only be deleted on its own machine.
+- **Names** with any of `" * / : < > ? \ |` in them are missing from the drive. So are the `Icon` file of a Mac folder and, on Windows, names like `con` or `aux`. A folder that holds one can only be deleted on its own machine, even if it looks empty here.
 - **If you may write in some folders only**, you can't move or rename links there, or folders with links in them.
 - **`.DS_Store` and `Thumbs.db`** from Finder and File Explorer are thrown away.
 - **Free space** is that of a Mac's or Linux machine's main disk. Something bigger that should go to another disk there needs `reach copy`.
@@ -340,7 +340,7 @@ Run the [Linux build](https://github.com/Bug-Finderr/reach/releases) in a normal
 
 For a separate [admin instance](#the-admin-instance), keep `sudo ./reach-linux-x86_64 --system serve` running too.
 
-Linux has no installer, uninstaller, clipboard sharing or screen glow. It can't show other machines in its file manager, but they can show its files. If the other machine may write in any of them, each shared folder then gets a hidden `.smb-streams` folder, for what a Mac or Windows keeps next to a file. It can't show questions, so the [mode table](#when-you-are-asked) applies as if nobody answered. In `ask` mode reach refuses screen use, commands, changes and connections. A copy can still move to the network.
+Linux has no installer, uninstaller, clipboard sharing or screen glow. It can't show other machines in its file manager, but they can show its files. If the other machine may write in any of them, each shared folder can then get a hidden `.smb-streams` folder, for what a Mac or Windows keeps next to a file. It can't show questions, so the [mode table](#when-you-are-asked) applies as if nobody answered. In `ask` mode reach refuses screen use, commands, changes and connections. A copy can still move to the network.
 
 ## Common problems
 

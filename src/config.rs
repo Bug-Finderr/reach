@@ -174,7 +174,7 @@ impl Access {
             bail!("not allowed: {} is not on a drive of this machine", path.display());
         }
         let real = resolve(&path)?;
-        if is_private(&real) {
+        if is_own(&real) {
             bail!("not allowed: {} holds reach's own keys and rights, or is another machine", path.display());
         }
         if self.everywhere(right) {
@@ -203,9 +203,12 @@ fn disks() -> impl Iterator<Item = char> {
 /// Whether a path is inside the folder of any reach instance, of any person. The key in there would let a reader pose
 /// as this machine. Or on another machine that is shown here, which gave its rights only to this one.
 pub fn is_private(path: &Path) -> bool {
-    let real = resolve(path).unwrap_or_else(|_| path.to_owned());
+    is_own(&resolve(path).unwrap_or_else(|_| path.to_owned()))
+}
+
+fn is_own(real: &Path) -> bool {
     #[cfg(target_os = "macos")]
-    if crate::explorer::shows(&real) {
+    if crate::explorer::shows(real) {
         return true;
     }
     let own = [Scope::User, Scope::System].into_iter().filter_map(|s| s.dir().ok()?.canonicalize().ok());
@@ -234,7 +237,7 @@ pub fn holds_private(path: &Path) -> bool {
 }
 
 /// The real location of a path whose last parts may not exist yet.
-fn resolve(path: &Path) -> Result<PathBuf> {
+pub fn resolve(path: &Path) -> Result<PathBuf> {
     let mut missing = Vec::new();
     let mut at = path;
     loop {

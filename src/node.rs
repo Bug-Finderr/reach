@@ -370,7 +370,7 @@ impl Node {
             }
             Request::Connect { host, port } => connect(&host, port, stream).await,
             Request::Drive { name: share, password } => {
-                let guest = Guest { person: self.person.clone(), scope: self.scope, id, name: name.into() };
+                let guest = Guest { person: self.person.clone(), scope: self.scope, id, name: name.into(), access };
                 drive::serve(guest, &share, &password, stream).await
             }
             Request::Listen { port, exact, group } => {

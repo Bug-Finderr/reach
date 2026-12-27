@@ -284,14 +284,16 @@ async fn act(scope: Scope, action: Action) -> Result<i32> {
             // What the system here remembers of the drives would stay otherwise.
             #[cfg(any(windows, target_os = "macos"))]
             {
-                let off = local::ask::<bool>(scope, &Local::Files { on: Some(false) }).await;
+                let off = local::ask::<bool>(Scope::User, &Local::Files { on: Some(false) }).await;
+                // A file from root would lock the person out.
                 if off.is_err()
-                    && let Ok(mut config) = scope.load()
+                    && (cfg!(windows) || !elevated())
+                    && let Ok(mut config) = Scope::User.load()
                 {
                     config.files = false;
-                    let _ = scope.save(&config);
+                    let _ = Scope::User.save(&config);
                 }
-                explorer::hide_all(scope).await;
+                explorer::hide_all(Scope::User).await;
             }
             install::uninstall()?;
         }
