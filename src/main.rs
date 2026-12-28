@@ -333,6 +333,12 @@ async fn serve(scope: Scope) -> Result<()> {
     if scope == Scope::User {
         std::thread::spawn(run::learn_path);
     }
+    // Task Scheduler starts the user's one below normal, whatever the priority in windows.ps1.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass};
+        SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+    }
     #[cfg(windows)]
     if scope == Scope::System && !scope.dir()?.exists() {
         bail!("use `reach install` first: it makes a folder for the key that only administrators can read");

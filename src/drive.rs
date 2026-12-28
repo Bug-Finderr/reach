@@ -55,7 +55,13 @@ pub struct Guest {
 
 impl Guest {
     fn may(&self, right: Right, path: &Path) -> SmbResult<()> {
-        let allowed = self.access.path(right, &path.to_string_lossy());
+        let allowed = self.access.check_path(right, path, None);
+        allowed.map(drop).map_err(|_| SmbError::AccessDenied)
+    }
+
+    /// The same, without another look at the disk where `find` had one.
+    fn may_at(&self, right: Right, found: &Found) -> SmbResult<()> {
+        let allowed = self.access.check_path(right, &found.full, found.real.clone());
         allowed.map(drop).map_err(|_| SmbError::AccessDenied)
     }
 
@@ -169,6 +175,8 @@ struct Drive {
     writes: bool,
     can: BackendCapabilities,
     places: Mutex<Vec<Arc<Place>>>,
+    /// The name and number of each place at the last look, and since when they are these.
+    seen: Mutex<(Vec<(String, u64)>, SystemTime)>,
     room: Mutex<Option<(Instant, VolumeInfo)>>,
     /// What it did last, for the log.
     last: Mutex<String>,
@@ -178,6 +186,8 @@ struct Drive {
 struct Found {
     /// The path on this machine.
     full: PathBuf,
+    /// Its real location, if the first look found it there.
+    real: Option<PathBuf>,
     /// The same in its place. None for a link to nothing, to what the caller may not see, or back to where it is.
     at: Option<(Arc<Place>, SmbPath)>,
     /// Whether it is a link itself, and whether one is on the way.
@@ -244,8 +254,8 @@ impl Drive {
             if let Ok(files) = place.files().await {
                 let mut can = files.capabilities();
                 can.block_cloning = false;
-                let (places, room, last) = (Mutex::new(places), Mutex::default(), Mutex::default());
-                return Ok(Drive { guest, writes, can, places, room, last });
+                let (places, seen) = (Mutex::new(places), Mutex::new((Vec::new(), SystemTime::now())));
+                return Ok(Drive { guest, writes, can, places, seen, room: Mutex::default(), last: Mutex::default() });
             }
         }
         bail!("none of your folders is there")
@@ -278,8 +288,15 @@ impl Drive {
         if is_elsewhere(&whole) {
             return Err(SmbError::AccessDenied);
         }
-        if resolve(&whole).is_ok_and(|real| real == place.real.join(PathBuf::from_iter(rest))) {
-            return Ok(Some(Found { full: whole, at: Some((place.clone(), inner)), link: false, through: false }));
+        let real = resolve(&whole).ok().filter(|real| *real == place.real.join(PathBuf::from_iter(rest)));
+        if real.is_some() {
+            return Ok(Some(Found {
+                full: whole,
+                real,
+                at: Some((place.clone(), inner)),
+                link: false,
+                through: false,
+            }));
         }
         let (mut full, mut link, mut through, mut back) = (place.root.clone(), false, false, false);
         let mut holders = Vec::new();
@@ -296,9 +313,9 @@ impl Drive {
             }
         }
         if !link && !through {
-            return Ok(Some(Found { full, at: Some((place.clone(), inner)), link, through }));
+            return Ok(Some(Found { full, real: None, at: Some((place.clone(), inner)), link, through }));
         }
-        let real = if !link || !follow {
+        let leads = if !link || !follow {
             full.parent().and_then(|holder| Some(holder.canonicalize().ok()?.join(full.file_name()?)))
         } else if back || self.guest.may(Right::Read, &full).is_err() {
             None
@@ -307,7 +324,7 @@ impl Drive {
         };
         // `LocalFsBackend` takes no link that has a full path or leaves its folder.
         let on = |real: &Path| places.iter().find_map(|place| Some((place.clone(), within(&place.real, real)?)));
-        Ok(Some(Found { at: real.and_then(|real| on(&real)), full, link, through }))
+        Ok(Some(Found { at: leads.and_then(|real| on(&real)), full, real: None, link, through }))
     }
 
     /// Something to remove or to move, which the places are not.
@@ -342,7 +359,7 @@ impl Shared {
             *drive.places.lock().unwrap() = now.clone();
             Ok(now)
         });
-        let mut top = Made::new("", true, SystemTime::now());
+        let mut inside = Vec::new();
         for place in looked.await.map_err(|_| SmbError::AccessDenied)? {
             let look = async {
                 let files = place.files().await?;
@@ -353,13 +370,19 @@ impl Shared {
                     (info.name, info.file_index) = (place.name.clone(), salted(info.file_index, place.salt));
                     // Windows says of each disk that it is hidden.
                     info.file_attributes = 0;
-                    top.inside.push(DirEntry { info });
+                    inside.push(DirEntry { info });
                 }
                 // A disk that comes back has to be opened anew.
                 Err(_) => *place.files.lock().unwrap() = Weak::new(),
             }
         }
-        Ok(top)
+        let mut seen = self.0.seen.lock().unwrap();
+        let now = inside.iter().map(|DirEntry { info }| (info.name.clone(), info.file_index)).collect();
+        // With a new date, a Mac asks for all of it again.
+        if seen.0 != now {
+            *seen = (now, SystemTime::now());
+        }
+        Ok(Made { inside, ..Made::new("", true, seen.1) })
     }
 
     /// The caller cannot tell a link from a folder: when it deletes one, it first deletes all that it finds inside.
@@ -404,9 +427,9 @@ impl ShareBackend for Shared {
             let made = Made::new(path.file_name().unwrap_or_default(), folder, time);
             return Ok((Box::new(made), OpenAction::Opened));
         };
-        drive.guest.may(Right::Read, &found.full)?;
+        drive.guest.may_at(Right::Read, &found)?;
         if writes || opts.write_attributes {
-            drive.guest.may(Right::Write, &found.full)?;
+            drive.guest.may_at(Right::Write, &found)?;
         }
         // Robocopy sets the attributes of a file that it just wrote, and tries it for ever.
         let drops = writes || opts.write_attributes && there.is_err();

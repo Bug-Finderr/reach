@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "reach"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1883,8 +1883,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 [[package]]
 name = "smb-server"
 version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75402b585527822fb3480c80104f4539aa8b2a71e86b07989530b0d13a75fd8f"
+source = "git+https://github.com/Bug-Finderr/rust-smb-server?rev=7c03f8bf59eb4c0945a86abeecf3c203f1e2ebff#7c03f8bf59eb4c0945a86abeecf3c203f1e2ebff"
 dependencies = [
  "aes",
  "aes-gcm",
