@@ -15,6 +15,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command as Process},
     sync::{mpsc, watch},
+    task::block_in_place,
     time::timeout,
 };
 
@@ -105,7 +106,8 @@ fn spawn(run: &Run) -> Result<(Child, Tree)> {
     let mut process = process(&run.command)?;
     let folder = run.cwd.as_deref().map_or_else(home, expand)?;
     // Checked here, because the system's own error would name the program instead.
-    if !folder.is_dir() {
+    // It can be on a drive that this reach carries itself.
+    if !block_in_place(|| folder.is_dir()) {
         bail!("there is no folder {}", folder.display());
     }
     process.current_dir(folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -116,7 +118,7 @@ fn spawn(run: &Run) -> Result<(Child, Tree)> {
     }
     #[cfg(unix)]
     process.envs(PATH.get().map(|path| ("PATH", path))).process_group(0);
-    let started = process.spawn();
+    let started = block_in_place(|| process.spawn());
     let mut child =
         started.with_context(|| format!("cannot start {}", process.as_std().get_program().to_string_lossy()))?;
     match Tree::of(&child) {

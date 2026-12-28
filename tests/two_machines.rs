@@ -292,6 +292,34 @@ fn a_restart_leaves_nothing_in_the_way() {
     }
 }
 
+/// Shows the other machines, and waits for the drive of one that has `inside` at its top. Gives the sign that it is
+/// there, too.
+#[cfg(any(windows, target_os = "macos"))]
+fn show(machine: &Machine, name: &str, inside: &str) -> (PathBuf, PathBuf) {
+    let sign = if cfg!(windows) {
+        let shortcuts = PathBuf::from(machine.path(r"Microsoft\Windows\Network Shortcuts"));
+        fs::create_dir_all(&shortcuts).unwrap();
+        shortcuts.join(format!("{name}.lnk"))
+    } else {
+        format!("/Volumes/{name}/{inside}").into()
+    };
+    machine.ok(&["files", "on"]);
+    wait_until("the drive is there", || sign.exists());
+    let drive = if cfg!(windows) {
+        let shortcut = fs::read(&sign).unwrap();
+        let target = shortcut[84..].split(|byte| *byte == 0).next().unwrap();
+        PathBuf::from(str::from_utf8(target).unwrap())
+    } else {
+        sign.parent().unwrap().into()
+    };
+    (sign, drive)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn names(folder: &Path) -> Vec<std::ffi::OsString> {
+    fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect()
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_drive_stays_inside_its_folders() {
@@ -312,24 +340,7 @@ fn a_drive_stays_inside_its_folders() {
     link(beta.path("shared"), beta.path("shared/app/back"));
     link(beta.path("shared/none"), beta.path("shared/app/dead"));
 
-    let sign = if cfg!(windows) {
-        let shortcuts = PathBuf::from(alpha.path(r"Microsoft\Windows\Network Shortcuts"));
-        fs::create_dir_all(&shortcuts).unwrap();
-        shortcuts.join(format!("{name}.lnk"))
-    } else {
-        format!("/Volumes/{name}/shared").into()
-    };
-    alpha.ok(&["files", "on"]);
-    wait_until("the drive is there", || sign.exists());
-    let drive = if cfg!(windows) {
-        let shortcut = fs::read(&sign).unwrap();
-        let target = shortcut[84..].split(|byte| *byte == 0).next().unwrap();
-        PathBuf::from(str::from_utf8(target).unwrap())
-    } else {
-        sign.parent().unwrap().into()
-    };
-    let names =
-        |folder: &Path| -> Vec<_> { fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect() };
+    let (sign, drive) = show(&alpha, name, "shared");
     assert_eq!(names(&drive), ["shared"]);
     let shared = drive.join("shared");
     fs::write(shared.join("new"), "from alpha").unwrap();
@@ -341,6 +352,34 @@ fn a_drive_stays_inside_its_folders() {
     fs::remove_dir_all(shared.join("app")).unwrap();
     assert!(!Path::new(&beta.path("shared/app")).exists());
     assert!(Path::new(&beta.path("shared/kept/sub/file")).exists());
+
+    alpha.ok(&["files", "off"]);
+    wait_until("the drive is gone", || !sign.exists());
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_whole_disk_looks_as_it_does_there() {
+    let name = "reach-test-disk";
+    let (alpha, beta) = (Machine::start("alpha"), Machine::start(name));
+    alpha.join(&beta, "user", &["--allow", "user"]);
+    let (sign, drive) = show(&alpha, name, "Users");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let is_hidden = |path: PathBuf| path.metadata().unwrap().file_attributes() & 2 != 0;
+        assert!(!is_hidden(drive.join("C")) && is_hidden(drive.join(r"C\ProgramData")));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        let is_hidden = |path: PathBuf| path.symlink_metadata().unwrap().st_flags() & 0x8000 != 0;
+        assert!(!is_hidden(drive.join("Users")) && is_hidden(drive.join("bin")));
+    }
+
+    // Alpha does not pass on what it gets from beta.
+    #[cfg(target_os = "macos")]
+    beta.refused(&["copy", &format!("alpha:{}/etc/hosts", drive.display()), &beta.path("x")], "on another machine");
 
     alpha.ok(&["files", "off"]);
     wait_until("the drive is gone", || !sign.exists());
