@@ -1,6 +1,6 @@
 [package]
 name = "reach"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -24,7 +24,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-smb-server = "0.12.2"
+# With a patch that keeps Finder from asking about every file.
+smb-server = { git = "https://github.com/Bug-Finderr/rust-smb-server", rev = "854512a442eaf45921289e7f0ca954c5279a91aa" }
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false }
