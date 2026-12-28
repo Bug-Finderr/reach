@@ -166,14 +166,12 @@ impl Access {
 
     pub fn path(&self, right: Right, path: &str) -> Result<PathBuf> {
         let path = expand(path)?;
-        self.check_start(right, &path)?;
-        let real = resolve(&path)?;
-        self.check_real(right, &path, &real)?;
+        let real = self.check_path(right, &path, None)?;
         Ok(if self.everywhere(right) { path } else { real })
     }
 
-    /// What `path` checks before anything looks at it.
-    pub fn check_start(&self, right: Right, path: &Path) -> Result<()> {
+    /// Gives the real location, or takes it from a caller that knows it.
+    pub fn check_path(&self, right: Right, path: &Path, real: Option<PathBuf>) -> Result<PathBuf> {
         self.check(right)?;
         // Windows sends the person's password hash to the server of any network path it looks at.
         if let Some(Component::Prefix(start)) = path.components().next()
@@ -182,12 +180,8 @@ impl Access {
         {
             bail!("not allowed: {} is not on a drive of this machine", path.display());
         }
-        Ok(())
-    }
-
-    /// What `path` checks once it knows the real location.
-    pub fn check_real(&self, right: Right, path: &Path, real: &Path) -> Result<()> {
-        if is_own(real) {
+        let real = real.map_or_else(|| resolve(path), Ok)?;
+        if is_own(&real) {
             bail!("not allowed: {} holds reach's own keys and rights, or is another machine", path.display());
         }
         let inside = |folder: &PathBuf| {
@@ -196,7 +190,7 @@ impl Access {
         if !self.everywhere(right) && !self.folders(right).flatten().any(inside) {
             bail!("not allowed: {} is outside your folders", path.display());
         }
-        Ok(())
+        Ok(real)
     }
 }
 

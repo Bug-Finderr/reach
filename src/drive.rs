@@ -55,15 +55,14 @@ pub struct Guest {
 
 impl Guest {
     fn may(&self, right: Right, path: &Path) -> SmbResult<()> {
-        let allowed = self.access.path(right, &path.to_string_lossy());
+        let allowed = self.access.check_path(right, path, None);
         allowed.map(drop).map_err(|_| SmbError::AccessDenied)
     }
 
     /// The same, without another look at the disk where `find` had one.
     fn may_at(&self, right: Right, found: &Found) -> SmbResult<()> {
-        let Some(real) = &found.real else { return self.may(right, &found.full) };
-        let allowed = self.access.check_start(right, &found.full);
-        allowed.and_then(|_| self.access.check_real(right, &found.full, real)).map_err(|_| SmbError::AccessDenied)
+        let allowed = self.access.check_path(right, &found.full, found.real.clone());
+        allowed.map(drop).map_err(|_| SmbError::AccessDenied)
     }
 
     async fn asks(&self, what: &str) -> SmbResult<()> {
@@ -187,7 +186,7 @@ struct Drive {
 struct Found {
     /// The path on this machine.
     full: PathBuf,
-    /// Its real location, if there is no link in it.
+    /// Its real location, if the first look found it there.
     real: Option<PathBuf>,
     /// The same in its place. None for a link to nothing, to what the caller may not see, or back to where it is.
     at: Option<(Arc<Place>, SmbPath)>,

@@ -333,7 +333,7 @@ async fn serve(scope: Scope) -> Result<()> {
     if scope == Scope::User {
         std::thread::spawn(run::learn_path);
     }
-    // Task Scheduler can start it below the programs that keep the processor busy.
+    // Task Scheduler starts the user's one below normal, whatever the priority in windows.ps1.
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass};
