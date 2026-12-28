@@ -21,10 +21,10 @@ use smb_server::{
     LocalFsBackend, OpenAction, OpenIntent, OpenOptions, Share, ShareBackend, SmbError, SmbPath, SmbResult, SmbServer,
     StreamInfo, StreamName, VolumeInfo,
 };
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{sync::mpsc, task::block_in_place, time::sleep};
 
 use crate::{
-    config::{Access, Config, Right, Scope, holds_private, resolve},
+    config::{Access, Config, Right, Scope, holds_private, home, is_elsewhere, resolve},
     net::Id,
     node::{blocking, connect, one_line},
     person::Person,
@@ -36,6 +36,10 @@ use crate::{
 pub const USER: &str = "reach";
 /// What Finder and File Explorer write into every folder that someone looks at. It is thrown away.
 const CLUTTER: [&str; 2] = [".DS_Store", "Thumbs.db"];
+/// FILE_ATTRIBUTE_HIDDEN and FILE_ATTRIBUTE_SYSTEM of Windows. File Explorer can show hidden files and still leave out
+/// those that have both.
+const HIDDEN: u32 = 2;
+const SYSTEM: u32 = 4;
 /// How long a change of rights or mode takes to reach files that are open.
 const RECHECK: Duration = Duration::from_secs(10);
 
@@ -201,6 +205,26 @@ fn holds_link(path: &Path) -> bool {
         .any(|entry| entry.map_or(true, |entry| is(entry.file_type())))
 }
 
+/// How to mark what the file manager of a Mac or Linux leaves out of this folder: only where someone starts to look
+/// around, since Windows shows names with a dot in a project as well.
+fn mark_in(folder: &Path) -> u32 {
+    match folder.parent() {
+        None if cfg!(unix) => HIDDEN | SYSTEM,
+        Some(_) if cfg!(unix) && home().is_ok_and(|home| folder == home) => HIDDEN,
+        _ => 0,
+    }
+}
+
+/// Whether a Mac marks it as hidden, such as its system folders.
+fn is_marked(_path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return _path
+        .symlink_metadata()
+        .is_ok_and(|there| std::os::macos::fs::MetadataExt::st_flags(&there) & libc::UF_HIDDEN != 0);
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 fn is_clutter(path: &SmbPath) -> bool {
     path.file_name().is_some_and(|name| CLUTTER.contains(&name))
 }
@@ -227,12 +251,23 @@ impl Drive {
         bail!("none of your folders is there")
     }
 
-    /// None for the top. `follow` says whether to go on to where the last name leads, if that is a link.
+    /// None for a top that lists the places. `follow` says whether to go on to where the last name leads, if that is a
+    /// link.
     fn find(&self, path: &SmbPath, follow: bool) -> SmbResult<Option<Found>> {
-        let Some((first, rest)) = path.components().split_first() else { return Ok(None) };
+        // As in `resolve`.
+        block_in_place(|| self.look_up(path, follow))
+    }
+
+    fn look_up(&self, path: &SmbPath, follow: bool) -> SmbResult<Option<Found>> {
         let places = self.places.lock().unwrap().clone();
-        let place = places.iter().find(|place| place.name.eq_ignore_ascii_case(first));
-        let place = place.ok_or(if rest.is_empty() { SmbError::NotFound } else { SmbError::PathNotFound })?;
+        let (place, rest) = match (&*places, path.components()) {
+            ([disk], names) if disk.name.is_empty() => (disk, names),
+            (_, []) => return Ok(None),
+            (_, [first, rest @ ..]) => {
+                let place = places.iter().find(|place| place.name.eq_ignore_ascii_case(first));
+                (place.ok_or(if rest.is_empty() { SmbError::NotFound } else { SmbError::PathNotFound })?, rest)
+            }
+        };
         // Windows leaves these out of a path, but the library opens the name as it is.
         if cfg!(windows) && rest.iter().any(|name| name.ends_with(['.', ' '])) {
             return Err(SmbError::AccessDenied);
@@ -240,6 +275,9 @@ impl Drive {
         let inner = rest.iter().try_fold(SmbPath::root(), |inner, name| inner.join(name))?;
         // Most paths have no link in them, and one look at the whole is faster than one at each name.
         let whole = place.root.join(PathBuf::from_iter(rest));
+        if is_elsewhere(&whole) {
+            return Err(SmbError::AccessDenied);
+        }
         if resolve(&whole).is_ok_and(|real| real == place.real.join(PathBuf::from_iter(rest))) {
             return Ok(Some(Found { full: whole, at: Some((place.clone(), inner)), link: false, through: false }));
         }
@@ -274,9 +312,14 @@ impl Drive {
 
     /// Something to remove or to move, which the places are not.
     fn movable(&self, path: &SmbPath) -> SmbResult<Found> {
-        let found = self.find(path, false)?.filter(|_| path.components().len() > 1).ok_or(SmbError::AccessDenied)?;
+        let found =
+            self.find(path, false)?.filter(|found| !self.is_place(&found.full)).ok_or(SmbError::AccessDenied)?;
         self.guest.may(Right::Write, found.holder())?;
         if holds_private(&found.full) { Err(SmbError::AccessDenied) } else { Ok(found) }
+    }
+
+    fn is_place(&self, path: &Path) -> bool {
+        self.places.lock().unwrap().iter().any(|place| place.root == path)
     }
 
     async fn change(&self, what: &str) -> SmbResult<()> {
@@ -308,6 +351,8 @@ impl Shared {
             match look.await {
                 Ok(mut info) => {
                     (info.name, info.file_index) = (place.name.clone(), salted(info.file_index, place.salt));
+                    // Windows says of each disk that it is hidden.
+                    info.file_attributes = 0;
                     top.inside.push(DirEntry { info });
                 }
                 // A disk that comes back has to be opened anew.
@@ -342,7 +387,7 @@ impl ShareBackend for Shared {
         let makes = opts.intent != OpenIntent::Open;
         let found = drive.find(path, true).map_err(|e| if makes { SmbError::AccessDenied } else { e })?;
         let Some(found) = found else { return Ok((Box::new(self.top().await?), OpenAction::Opened)) };
-        let there = found.full.symlink_metadata();
+        let there = block_in_place(|| found.full.symlink_metadata());
         let makes = makes && (opts.intent != OpenIntent::OpenOrCreate || there.is_err());
         let writes = makes || opts.write;
         if opts.delete_on_close {
@@ -352,7 +397,7 @@ impl ShareBackend for Shared {
             // Such a link can only be looked at and deleted.
             let time = there.and_then(|there| there.modified()).ok().filter(|_| found.link && !writes);
             let time = time.ok_or(SmbError::AccessDenied)?;
-            let folder = found.full.is_dir();
+            let folder = block_in_place(|| found.full.is_dir());
             if folder && opts.non_directory || !folder && opts.directory {
                 return Err(if folder { SmbError::IsDirectory } else { SmbError::NotADirectory });
             }
@@ -508,7 +553,7 @@ fn salted(file_index: u64, salt: u64) -> u64 {
     if file_index == 0 { 0 } else { file_index ^ salt }
 }
 
-/// What is on no disk: the top of the drive, a link that leads nowhere, or a file that is thrown away. It has no
+/// What is on no disk: a top that lists the places, a link that leads nowhere, or a file that is thrown away. It has no
 /// number, and after the first one a Mac tells files apart by path. By number, it takes two hard links for one file and
 /// deletes the wrong one.
 struct Made {
@@ -585,6 +630,7 @@ struct Opened {
     path: SmbPath,
     full: PathBuf,
     salt: u64,
+    mark: u32,
     /// Whether it is a link or was reached through one.
     linked: bool,
     /// When it was last allowed to change.
@@ -611,6 +657,7 @@ impl Opened {
             path: path.clone(),
             full: real.unwrap_or_else(|| found.full.clone()),
             salt,
+            mark: found.full.parent().map(mark_in).filter(|mark| *mark != 0 && is_marked(&found.full)).unwrap_or(0),
             linked,
             allowed: Mutex::new(allowed.then(Instant::now)),
         }
@@ -630,6 +677,33 @@ impl Opened {
             *self.allowed.lock().unwrap() = Some(Instant::now());
         }
         Ok(())
+    }
+
+    /// Adds what the library does not know to a list of this folder.
+    fn complete(&self, all: &mut [DirEntry]) {
+        let mark = mark_in(&self.full);
+        for DirEntry { info } in all {
+            info.file_index = salted(info.file_index, self.salt);
+            let full = self.full.join(&info.name);
+            // `stat` does not say it of a name with a dot, since nothing can write over a file that is hidden.
+            if [".DS_Store", ".localized"].contains(&&*info.name) {
+                info.file_attributes |= HIDDEN | SYSTEM;
+            } else if mark != 0 && (info.name.starts_with('.') || is_marked(&full)) {
+                info.file_attributes |= mark;
+            }
+            // The disk lists a link as an empty file, and only that of a Mac or Linux says that it is one.
+            let empty = !info.is_directory && info.end_of_file == 0;
+            if !info.unix_mode.map_or(empty, |mode| mode & 0o170000 == 0o120000) || !is_link(&full) {
+                continue;
+            }
+            let found = self.path.join(&info.name).and_then(|path| self.drive.find(&path, true));
+            let leads = found.is_ok_and(|found| found.is_some_and(|found| found.at.is_some()));
+            let there = full.metadata().ok();
+            info.is_directory = there.as_ref().is_some_and(|there| there.is_dir());
+            info.end_of_file = there.as_ref().filter(|_| leads).map_or(0, |there| there.len());
+            #[cfg(unix)]
+            (info.unix_mode = Some(there.map_or(0o100644, |there| std::os::unix::fs::MetadataExt::mode(&there))));
+        }
     }
 }
 
@@ -652,6 +726,12 @@ impl Handle for Opened {
     async fn stat(&self) -> SmbResult<FileInfo> {
         let mut info = self.inner.stat().await?;
         info.file_index = salted(info.file_index, self.salt);
+        if self.drive.is_place(&self.full) {
+            // The top of a whole disk has no number, for the reason given at `Made`.
+            (info.file_index, info.file_attributes) = (0, 0);
+        } else {
+            info.file_attributes |= self.mark;
+        }
         Ok(info)
     }
     async fn set_times(&self, times: FileTimes) -> SmbResult<()> {
@@ -673,22 +753,7 @@ impl Handle for Opened {
         let mut all = self.inner.list_dir_sized(pattern, ea_size).await?;
         // Neither Windows nor a Mac can ask for these.
         all.retain(|entry| !entry.info.name.ends_with(['.', ' ']));
-        for DirEntry { info } in &mut all {
-            info.file_index = salted(info.file_index, self.salt);
-            // The disk lists a link as an empty file, and only that of a Mac or Linux says that it is one.
-            let empty = !info.is_directory && info.end_of_file == 0;
-            let full = self.full.join(&info.name);
-            if !info.unix_mode.map_or(empty, |mode| mode & 0o170000 == 0o120000) || !is_link(&full) {
-                continue;
-            }
-            let found = self.path.join(&info.name).and_then(|path| self.drive.find(&path, true));
-            let leads = found.is_ok_and(|found| found.is_some_and(|found| found.at.is_some()));
-            let there = full.metadata().ok();
-            info.is_directory = there.as_ref().is_some_and(|there| there.is_dir());
-            info.end_of_file = there.as_ref().filter(|_| leads).map_or(0, |there| there.len());
-            #[cfg(unix)]
-            (info.unix_mode = Some(there.map_or(0o100644, |there| std::os::unix::fs::MetadataExt::mode(&there))));
-        }
+        block_in_place(|| self.complete(&mut all));
         Ok(all)
     }
     async fn close(self: Box<Self>) -> SmbResult<()> {

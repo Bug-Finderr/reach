@@ -105,9 +105,10 @@ reach files on
 
 Run it as yourself where you want to see the other machines. Each one that lets you [`read`](#who-may-do-what) becomes a network drive with its name: under This PC in File Explorer, under Locations in Finder. Open, edit, copy, rename and delete there as usual. Changing anything also needs `write`. Machines whose name ends in `-admin` are left out. Run `reach files` to see the setting or `reach files off` to remove the drives. It starts off. File Explorer needs Windows 11 24H2 or later.
 
-If you may read everything, the drive has the disks: `C`, `D` and so on for Windows, `Disk` for a Mac or Linux. A PC's own network drives are left out. Otherwise the drive has the folders of your groups.
+If you may read everything, the drive shows what that machine has: the disks `C`, `D` and so on of a PC, or the top folders of a Mac or Linux. A PC's own network drives are left out, and what a Mac shows of other machines can't be opened. Otherwise the drive has the folders of your groups.
 
 - **Deleting is final.** Nothing goes to the Recycle Bin or the Trash. A delete that isn't allowed looks as if it worked, but the file is still there and comes back with a refresh.
+- **Hidden there is hidden here.** This covers the system folders of a PC or Mac, such as `$Recycle.Bin` and `bin`. On a Mac or Linux, names with a dot are hidden at the top and in the home folder, and Finder's `.DS_Store` files everywhere. Turn on hidden items to see them. File Explorer still leaves out the system folders, but opens them if you type the name in the address bar, such as `Volumes`, where a Mac's other disks are. `xcopy` and a `*` in PowerShell skip what is hidden, and `Remove-Item` needs `-Force` for it.
 - **Many small files** are much faster with [`reach copy`](#copy-files-and-folders). Over a USB 2 cable, big files are as fast here.
 - **When the cable or the other machine goes away**, a copy goes on over whatever comes back within about 15 seconds, without asking. After that programs get an error. File Explorer works again once the machine is back. On a Mac the drive disappears until then.
 - **Links** open what they lead to. One that leads to nothing, out of your folders or back to a folder it is in looks empty. What is behind a link can only be deleted in its real folder, so deleting a folder never takes what its links lead to.

@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use tokio::task::block_in_place;
 
 use crate::net::{self, Id};
 
@@ -140,11 +141,11 @@ impl Access {
         self.folders(right).any(Vec::is_empty)
     }
 
-    /// The folders to start from when looking around, by name.
+    /// The folders to start from when looking around, by name. The whole disk of a Mac or Linux has none.
     pub fn places(&self) -> Result<Vec<(String, PathBuf)>> {
         if self.everywhere(Right::Read) {
             #[cfg(unix)]
-            return Ok(vec![("Disk".into(), "/".into())]);
+            return Ok(vec![(String::new(), "/".into())]);
             #[cfg(windows)]
             return Ok(disks().map(|letter| (letter.into(), format!(r"{letter}:\").into())).collect());
         }
@@ -206,9 +207,16 @@ pub fn is_private(path: &Path) -> bool {
     is_own(&resolve(path).unwrap_or_else(|_| path.to_owned()))
 }
 
-fn is_own(real: &Path) -> bool {
+/// Whether it is on another machine that a Mac shows. A look at it goes through this reach, and through that one.
+pub fn is_elsewhere(_path: &Path) -> bool {
     #[cfg(target_os = "macos")]
-    if crate::explorer::shows(real) {
+    return crate::explorer::shows(_path);
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+fn is_own(real: &Path) -> bool {
+    if is_elsewhere(real) {
         return true;
     }
     let own = [Scope::User, Scope::System].into_iter().filter_map(|s| s.dir().ok()?.canonicalize().ok());
@@ -238,6 +246,14 @@ pub fn holds_private(path: &Path) -> bool {
 
 /// The real location of a path whose last parts may not exist yet.
 pub fn resolve(path: &Path) -> Result<PathBuf> {
+    if is_elsewhere(path) {
+        bail!("not allowed: {} is on another machine", path.display());
+    }
+    // A link can still lead there, and that answers only while the other tasks of this reach go on.
+    block_in_place(|| locate(path))
+}
+
+fn locate(path: &Path) -> Result<PathBuf> {
     let mut missing = Vec::new();
     let mut at = path;
     loop {
