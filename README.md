@@ -2,7 +2,7 @@
 
 Let agents and people work across your machines, without sharing logins.
 
-https://github.com/user-attachments/assets/af69871a-fc41-4450-b1dd-0e8dc75bbe35
+https://github.com/user-attachments/assets/c94a30ae-f116-439e-a9d0-b2b9d7c1ecfc
 
 I built reach so I could ask my coding agent on Windows, “Does this change work on my Mac?” and let it find out. I didn't want to wire several tools together or switch computers to run tests and send screenshots back.
 
