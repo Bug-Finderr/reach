@@ -375,6 +375,11 @@ fn a_whole_disk_looks_as_it_does_there() {
         use std::os::macos::fs::MetadataExt;
         let is_hidden = |path: PathBuf| path.symlink_metadata().unwrap().st_flags() & 0x8000 != 0;
         assert!(!is_hidden(drive.join("Users")) && is_hidden(drive.join("bin")));
+        // A Mac that goes by number takes these two for one file, and can delete the wrong one.
+        fs::write(beta.path("one"), "").unwrap();
+        fs::hard_link(beta.path("one"), beta.path("two")).unwrap();
+        let number = |name| drive.join(&beta.path(name)[1..]).metadata().unwrap().st_ino();
+        assert_ne!(number("one"), number("two"));
     }
 
     // Alpha does not pass on what it gets from beta.

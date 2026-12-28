@@ -553,7 +553,7 @@ fn salted(file_index: u64, salt: u64) -> u64 {
     if file_index == 0 { 0 } else { file_index ^ salt }
 }
 
-/// What is on no disk: the top of the drive, a link that leads nowhere, or a file that is thrown away. It has no
+/// What is on no disk: a top that lists the places, a link that leads nowhere, or a file that is thrown away. It has no
 /// number, and after the first one a Mac tells files apart by path. By number, it takes two hard links for one file and
 /// deletes the wrong one.
 struct Made {
@@ -727,7 +727,8 @@ impl Handle for Opened {
         let mut info = self.inner.stat().await?;
         info.file_index = salted(info.file_index, self.salt);
         if self.drive.is_place(&self.full) {
-            info.file_attributes = 0;
+            // The top of a whole disk has no number, for the reason given at `Made`.
+            (info.file_index, info.file_attributes) = (0, 0);
         } else {
             info.file_attributes |= self.mark;
         }
