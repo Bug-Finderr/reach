@@ -74,6 +74,12 @@ impl Id {
     }
 }
 
+/// For a program to repeat, so without odd characters.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn secret() -> Result<String> {
+    Ok(data_encoding::BASE32_NOPAD.encode(&random::<16>()?))
+}
+
 pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     aws_lc_rs::default_provider().secure_random.fill(&mut bytes).ok().context("no random numbers")?;

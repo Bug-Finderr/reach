@@ -9,7 +9,7 @@ reach copy mac:~/Desktop/a.png .
 Replace `mac` with a name from `reach status`. If the list is empty, [pair the machines](README.md#pair) first.
 
 - [Commands and terminals](#commands-and-terminals) · [Copy](#copy-files-and-folders) · [Sync](#keep-a-folder-up-to-date) · [Search](#find-files-and-text)
-- [Ports](#forward-a-port) · [Clipboard](#share-the-clipboard) · [Screen](#use-the-screen) · [Agent tools and jobs](#use-reach-with-an-agent)
+- [Ports](#forward-a-port) · [Clipboard](#share-the-clipboard) · [File Explorer and Finder](#open-files-in-file-explorer-or-finder) · [Screen](#use-the-screen) · [Agent tools and jobs](#use-reach-with-an-agent)
 - [Unplugging and networks](#unplugging-and-networks) · [Who may do what](#who-may-do-what) · [When you are asked](#when-you-are-asked) · [What macOS asks](#what-macos-asks)
 - [Admin](#the-admin-instance) · [Settings](#settings) · [Log](#the-log) · [Update or remove](#update-or-remove-reach) · [Linux](#linux) · [Common problems](#common-problems)
 
@@ -96,6 +96,30 @@ reach clipboard on
 Run it on both machines, as yourself, on Windows or macOS. Each machine must give the other [`control`](#who-may-do-what). Run `reach clipboard` to see the setting or `reach clipboard off` to stop sharing. It starts off.
 
 Copy text or a picture on one and paste it on the other. Pictures can be about 8K (128 MiB of pixels). Files and anything a password manager marks as secret stay here. No mode asks before sharing.
+
+## Open files in File Explorer or Finder
+
+```
+reach files on
+```
+
+Run it as yourself where you want to see the other machines. Each one that lets you [`read`](#who-may-do-what) becomes a network drive with its name: under This PC in File Explorer, under Locations in Finder. Open, edit, copy, rename and delete there as usual. Changing anything also needs `write`. Machines whose name ends in `-admin` are left out. Run `reach files` to see the setting or `reach files off` to remove the drives. It starts off. File Explorer needs Windows 11 24H2 or later.
+
+If you may read everything, the drive has the disks: `C`, `D` and so on for Windows, `Disk` for a Mac or Linux. A PC's own network drives are left out. Otherwise the drive has the folders of your groups.
+
+- **Deleting is final.** Nothing goes to the Recycle Bin or the Trash. A delete that isn't allowed looks as if it worked, but the file is still there and comes back with a refresh.
+- **Many small files** are much faster with [`reach copy`](#copy-files-and-folders). Over a USB 2 cable, big files are as fast here.
+- **When the cable or the other machine goes away**, a copy goes on over whatever comes back within about 15 seconds, without asking. After that programs get an error. File Explorer works again once the machine is back. On a Mac the drive disappears until then.
+- **Links** open what they lead to. One that leads to nothing, out of your folders or back to a folder it is in looks empty. What is behind a link can only be deleted in its real folder, so deleting a folder never takes what its links lead to.
+- **A new file on the other machine** can take 10 seconds to show on Windows.
+- **The same file on two machines.** Nobody is warned when both change it at once.
+- **Names** with any of `" * / : < > ? \ |` in them, or a dot or space at the end, are missing from the drive. So are the `Icon` file of a Mac folder and, on Windows, names like `con` or `aux`. A folder that holds one can only be deleted on its own machine, even if it looks empty here. When a Mac puts such a name on the drive, the other machine gets another character in its place, so use `reach copy` for those.
+- **If you may write in some folders only**, you can't move or rename links there, or folders with links in them.
+- **`.DS_Store` and `Thumbs.db`** from Finder and File Explorer are thrown away.
+- **On a Windows disk with exFAT or FAT32**, a deletion leaves a hidden `.smb-deleted` folder.
+- **Free space** is that of a Mac's or Linux machine's main disk. Something bigger that should go to another disk there needs `reach copy`.
+- **Programs that run as administrator** on Windows don't see the drives. Copy an installer here first.
+- **After you eject a drive**, `reach files off` and `reach files on` bring it back.
 
 ## Use the screen
 
@@ -239,14 +263,15 @@ The times apply if you don't answer.
 - **Screen.** After 10 minutes without use, reach asks again. A refusal lasts a minute.
 - **Cable.** The machine that started the transfer asks. Choose **Use the network** or **Wait for the cable**. reach remembers the answer for a minute for other transfers to or from that machine.
 - **Commands and changes.** In `ask` mode the machine doing the work asks before starting a command, terminal or job, writing or editing a file, receiving a copy, starting a sync, connecting to a port or opening a reverse port. Reading and searching need no answer.
+- **Changes in File Explorer or Finder.** In `ask` mode reach asks before the first one and refuses after 20 seconds. A yes holds until 10 minutes pass without a change, a no for a minute.
 
-In `ask` mode, **Allow all for 15 minutes** on a command or change also covers the screen for that machine. The cable question stays separate. On Windows the admin instance offers only Yes and No.
+In `ask` mode, **Allow all for 15 minutes** on a command or change also covers the screen and File Explorer or Finder for that machine. The cable question stays separate. On Windows the admin instance offers only Yes and No.
 
 Only `ask` holds back a machine with `run`. In the other modes it could change the mode itself.
 
 ## What macOS asks
 
-If a command waits the first time it uses the local network, Desktop, Documents or Downloads, look at the Mac's screen. macOS asks once for each. To allow the folders together and reach others such as Mail, add `/Library/PrivilegedHelperTools/reach` under Full Disk Access. The local network has its own setting, under Privacy & Security, Local Network.
+If a command or a drive waits the first time it uses the local network, Desktop, Documents or Downloads, look at the Mac's screen. macOS asks once for each. To allow the folders together and reach others such as Mail, add `/Library/PrivilegedHelperTools/reach` under Full Disk Access. The local network has its own setting, under Privacy & Security, Local Network.
 
 ## The admin instance
 
@@ -282,19 +307,20 @@ listen = "0.0.0.0"
 cable = true
 mode = "default"
 clipboard = false
+files = false
 ```
 
 - `name` is what this machine calls itself when pairing. `[peers]` holds the machines it knows, their IDs, groups, ports and addresses. Use the [pairing and access commands](#who-may-do-what) to change them.
 - `port` is the TCP port, 4747 for a user and 4748 for admin. If you change it, pair again so the other machine knows the new port.
 - `listen` defaults to all IPv4 addresses. Set one address to listen there only. reach waits for that address to be available.
 - To turn off USB setup on Windows, set `cable = false` in `%ProgramData%\reach\config.toml`.
-- `mode` and `clipboard` store what you set with the commands of those names. Add [your own groups](#make-your-own-group) as `[groups.name]` sections.
+- `mode`, `clipboard` and `files` store what you set with the commands of those names. Add [your own groups](#make-your-own-group) as `[groups.name]` sections.
 
-Changes to rights apply from the next request. For `port`, `listen` or `cable`, run `reach install` again or restart a foreground `reach serve`.
+Changes to rights apply from the next request, and within 10 seconds to a drive that is open. For `port`, `listen` or `cable`, run `reach install` again or restart a foreground `reach serve`.
 
 ## The log
 
-Look in `reach.log` in the [settings folder](#settings) of the machine doing the work. Each incoming request gets a line with the time, machine name and what it asked for, even if refused. This can include command lines, paths and search terms. The log leaves out the contents of copied files.
+Look in `reach.log` in the [settings folder](#settings) of the machine doing the work. Each incoming request gets a line with the time, machine name and what it asked for, even if refused. Only the short checks whether this machine is there get none. In File Explorer or Finder, changes get a line each time their kind or folder changes. Files that are only read there aren't listed. This can include command lines, paths and search terms. The log leaves out the contents of copied files.
 
 The log also shows pairing, startup and changes of connection. For USB problems check the Windows admin log for `cable:` lines. Once the log passes 5 MiB, reach moves it to `reach.old.log` on the next entry.
 
@@ -304,7 +330,7 @@ To update, repeat [Install](README.md#install) with the new download, on both ma
 
 Run `reach uninstall` as yourself and approve the administrator request. It stops both instances and removes the installed program and its startup entries. Windows also removes the firewall rule and restores the usual USB driver. Wait for the Windows message that removal is complete.
 
-**Keys and settings stay in both folders**, so a later install can use the same pairings.
+**Keys and settings stay in both folders**, so a later install can use the same pairings. Only `reach files` goes back to off.
 
 ## Linux
 
@@ -317,7 +343,7 @@ Run the [Linux build](https://github.com/Bug-Finderr/reach/releases) in a normal
 
 For a separate [admin instance](#the-admin-instance), keep `sudo ./reach-linux-x86_64 --system serve` running too.
 
-Linux has no installer, uninstaller, clipboard sharing or screen glow. It can't show questions, so the [mode table](#when-you-are-asked) applies as if nobody answered. In `ask` mode reach refuses screen use, commands, changes and connections. A copy can still move to the network.
+Linux has no installer, uninstaller, clipboard sharing or screen glow. It can't show other machines in its file manager, but they can show its files. If the other machine may write in any of them, each shared folder can then get a hidden `.smb-streams` folder, for what a Mac or Windows keeps next to a file. It can't show questions, so the [mode table](#when-you-are-asked) applies as if nobody answered. In `ask` mode reach refuses screen use, commands, changes and connections. A copy can still move to the network.
 
 ## Common problems
 

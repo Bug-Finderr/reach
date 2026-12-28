@@ -19,7 +19,7 @@ use data_encoding::BASE32_NOPAD_NOCASE as BASE32;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{broadcast, mpsc},
+    sync::{Notify, broadcast, mpsc},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -27,6 +27,7 @@ use tokio::{
 use crate::{
     clipboard::{self, Copied},
     config::{Config, Peer, Right, Scope, write_private},
+    drive::{self, Guest},
     files,
     line::{self, Program},
     net::{self, ANSWER_TIMEOUT, Id, Me, cable, has_cable, is_cable, listen_here, own_hosts},
@@ -56,8 +57,11 @@ struct Invite {
     made: Instant,
 }
 
+/// What a machine that is not paired gets to hear.
+pub const STRANGER: &str = "this machine does not know you: pair first";
+
 pub struct Node {
-    scope: Scope,
+    pub scope: Scope,
     /// Another number after each start.
     start: u32,
     me: Me,
@@ -75,6 +79,10 @@ pub struct Node {
     jobs: Jobs,
     /// Ports that other machines listen on here, each for as long as one of its streams is open.
     listeners: Mutex<HashMap<(Id, u64), Weak<TcpListener>>>,
+    /// Tells `explorer` to look again at what to show.
+    pub show_changed: Notify,
+    /// Set by `files off`, which can be over before the machines were hidden.
+    pub hides: AtomicBool,
     /// What `sync` brought here, by the folder there and the one here, to remove it once it is gone there.
     mirrored: Mutex<HashMap<(Id, String, PathBuf), files::Known>>,
 }
@@ -109,11 +117,15 @@ impl Node {
             config: Mutex::default(),
             jobs: Jobs::default(),
             listeners: Default::default(),
+            show_changed: Notify::new(),
+            hides: AtomicBool::new(false),
             mirrored: Mutex::default(),
         });
         tokio::spawn(node.clone().accept(listener));
         if scope == Scope::User {
             tokio::spawn(node.clone().share_clipboard());
+            #[cfg(any(windows, target_os = "macos"))]
+            tokio::spawn(crate::explorer::keep(node.clone()));
         }
         Ok(node)
     }
@@ -137,7 +149,7 @@ impl Node {
         let mut changes = self.changed.subscribe();
         let config = self.scope.load()?;
         let Some((name, peer)) = config.peer(id) else {
-            return reply::<(), _>(&mut connection.w, Err("this machine does not know you: pair first")).await;
+            return reply::<(), _>(&mut connection.w, Err(STRANGER)).await;
         };
         self.learn(id, hello.hosts);
         let key = (id, hello.stream);
@@ -197,11 +209,17 @@ impl Node {
         let mut config = self.scope.load()?;
         let result = edit(&mut config)?;
         self.scope.save(&config)?;
+        self.show_changed.notify_one();
         Ok(result)
     }
 
-    /// `copy` is what this copies, if it does.
-    async fn open(self: &Arc<Self>, name: &str, copy: Option<String>) -> Result<(Stream, Id, SocketAddr)> {
+    /// `copy` is what this copies, if it does. A lost connection is looked for again for as long as `patience`.
+    pub async fn open(
+        self: &Arc<Self>,
+        name: &str,
+        copy: Option<String>,
+        patience: Duration,
+    ) -> Result<(Stream, Id, SocketAddr)> {
         let config = self.scope.load()?;
         let Some(peer) = config.peers.get(name) else {
             let known: Vec<_> = config.peers.keys().map(String::as_str).collect();
@@ -215,6 +233,7 @@ impl Node {
             peer: peer.clone(),
             stream: u64::from(self.start) << 32 | u64::from(u32::from_le_bytes(net::random()?)),
             copy,
+            patience,
             at,
             on_cable: is_cable(at),
             first: None,
@@ -295,13 +314,17 @@ impl Node {
         let id = peer.id;
         let request: Request = timeout(ANSWER_TIMEOUT, recv_json(&mut stream.r)).await??;
         let access = config.access(self.scope, peer);
-        self.scope.log(&format!("{name}  {}", describe(&request)));
+        // Asked again and again, only to see whether this machine is there.
+        if !matches!(request, Request::Info) {
+            self.scope.log(&format!("{name}  {}", describe(&request)));
+        }
 
         let Stream { r, w } = &mut *stream;
         let allowed = match &request {
             Request::Run(_) | Request::Terminal { .. } | Request::Start(_) => access.check(Right::Run),
             Request::Jobs | Request::Output { .. } | Request::Kill { .. } => access.check(Right::Run),
             Request::Connect { .. } | Request::Listen { .. } => access.check(Right::Forward),
+            Request::Drive { .. } => access.check(Right::Read),
             Request::Clipboard { .. } if !config.clipboard => Err(anyhow!("this machine does not share its clipboard")),
             Request::Clipboard { .. } => access.check(Right::Control),
             Request::Screen => access.check(Right::Screen).or_else(|_| access.check(Right::Control)),
@@ -346,6 +369,10 @@ impl Node {
                 screen::serve(access.check(Right::Control).is_ok(), &self.person, (id, name), stream).await
             }
             Request::Connect { host, port } => connect(&host, port, stream).await,
+            Request::Drive { name: share, password } => {
+                let guest = Guest { person: self.person.clone(), scope: self.scope, id, name: name.into(), access };
+                drive::serve(guest, &share, &password, stream).await
+            }
             Request::Listen { port, exact, group } => {
                 let listener = match open {
                     Some(listener) => Ok(listener),
@@ -449,7 +476,7 @@ impl Node {
                 if config.access(self.scope, peer).check(Right::Control).is_ok() {
                     let (node, name, copied) = (self.clone(), name.clone(), copied.clone());
                     sending.spawn(async move {
-                        let (mut stream, ..) = node.open(&name, None).await?;
+                        let (mut stream, ..) = node.open(&name, None, PATIENCE).await?;
                         send_json(&mut stream.w, &Request::Clipboard { size: copied.size }).await?;
                         answer::<()>(&mut stream.r).await?;
                         files::send_data(&mut stream.w, &copied.data).await?;
@@ -474,7 +501,7 @@ impl Node {
         match recv_json(&mut stream.r).await? {
             Local::Open { machine, copy } => {
                 let mut changes = self.changed.subscribe();
-                let opened = self.open(&machine, copy).await;
+                let opened = self.open(&machine, copy, PATIENCE).await;
                 reply(w, opened.as_ref().map(drop)).await?;
                 let (mut far, id, _) = opened?;
                 let there = async {
@@ -503,6 +530,20 @@ impl Node {
                     self.change(|c| Ok(std::mem::replace(&mut c.clipboard, on))).map(|_| on)
                 };
                 reply(w, on.map_or_else(|| Ok(self.scope.load()?.clipboard), set)).await
+            }
+            Local::Files { on } => {
+                let set = |on: bool| {
+                    if self.scope == Scope::System || cfg!(not(any(windows, target_os = "macos"))) {
+                        bail!("only a person's own instance on Windows or a Mac can show them");
+                    }
+                    #[cfg(windows)]
+                    if on {
+                        crate::explorer::check_system()?;
+                    }
+                    self.hides.fetch_or(!on, Ordering::Relaxed);
+                    self.change(|c| Ok(std::mem::replace(&mut c.files, on))).map(|_| on)
+                };
+                reply(w, on.map_or_else(|| Ok(self.scope.load()?.files), set)).await
             }
             Local::Status => reply(w, self.status().await).await,
             Local::Invite { groups } => reply(w, self.invite(groups)).await,
@@ -554,8 +595,8 @@ impl Node {
         Ok(Status { name: config.name, mode: config.mode, clipboard: config.clipboard, machines })
     }
 
-    async fn find(self: &Arc<Self>, name: &str) -> Result<Found> {
-        let (mut stream, _, at) = self.open(name, None).await?;
+    pub async fn find(self: &Arc<Self>, name: &str) -> Result<Found> {
+        let (mut stream, _, at) = self.open(name, None, PATIENCE).await?;
         let began = Instant::now();
         let asked = async {
             send_json(&mut stream.w, &Request::Info).await?;
@@ -573,6 +614,7 @@ struct Calling {
     peer: Peer,
     stream: u64,
     copy: Option<String>,
+    patience: Duration,
     /// Where the connection goes, and whether that is the cable.
     at: SocketAddr,
     on_cable: bool,
@@ -642,7 +684,7 @@ impl line::Source for Calling {
                     Err(_) => {}
                 }
             }
-            if lost.elapsed() > PATIENCE {
+            if lost.elapsed() > self.patience {
                 return None;
             }
             sleep(SECOND).await;
@@ -702,7 +744,7 @@ async fn changed(changes: &mut broadcast::Receiver<Id>, id: Id) {
     while changes.recv().await.is_ok_and(|other| other != id) {}
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(work).await?
 }
 
@@ -733,7 +775,7 @@ async fn relay(from: &mut Reader, to: &mut Writer) -> Result<()> {
     }
 }
 
-async fn connect(host: &str, port: u16, stream: &mut Stream) -> Result<()> {
+pub async fn connect(host: &str, port: u16, stream: &mut Stream) -> Result<()> {
     let tcp = timeout(ANSWER_TIMEOUT, TcpStream::connect((host, port))).await;
     let tcp = tcp.map_err(Into::into).flatten().with_context(|| format!("cannot reach {host}:{port}"));
     reply(&mut stream.w, tcp.as_ref().map(drop)).await?;
@@ -806,8 +848,13 @@ fn describe(request: &Request) -> String {
         }
         Request::Listen { port, .. } => format!("listen on port {port} here, and answer from its side"),
         Request::Clipboard { .. } => "put what it copied on the clipboard".into(),
+        Request::Drive { .. } => "look at the files here".into(),
         other => format!("{other:?}").to_lowercase(),
     };
+    one_line(&text)
+}
+
+pub fn one_line(text: &str) -> String {
     // Nothing may hide what it does: not a new line, a gap, a character that turns the text around, or length.
     let lines: Vec<_> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     let hides = |c: char| {

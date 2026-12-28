@@ -65,6 +65,7 @@ reach run mac 'uname -a'
 reach copy project mac:~/work/
 reach sync project mac:~/work/project   # keeps it like the one here
 reach clipboard on                      # on both, each allowed to use the other
+reach files on                          # your other machines show up in File Explorer or Finder
 ```
 
 For an agent, on the machine where it works:

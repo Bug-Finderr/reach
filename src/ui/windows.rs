@@ -25,15 +25,12 @@ use windows_sys::{
 use crate::{
     config::Scope,
     person::{Answer, Question},
+    wide,
 };
 
 const YES: i32 = 101;
 const LONGER: i32 = 102;
 const NO: i32 = 103;
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
 
 fn check(result: BOOL) -> Result<()> {
     if result == 0 { Err(std::io::Error::last_os_error().into()) } else { Ok(()) }

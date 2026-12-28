@@ -96,6 +96,9 @@ pub struct Config {
     /// They have to share theirs too.
     #[serde(default)]
     pub clipboard: bool,
+    /// Whether the other machines show up in File Explorer or Finder here.
+    #[serde(default)]
+    pub files: bool,
     #[serde(default)]
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
@@ -128,8 +131,36 @@ impl Access {
         Ok(())
     }
 
+    /// Those of each group that gives the right. No folders in a group stand for all.
+    pub fn folders(&self, right: Right) -> impl Iterator<Item = &Vec<PathBuf>> {
+        self.groups.iter().filter(move |g| g.can.contains(&right)).map(|g| &g.folders)
+    }
+
     pub fn everywhere(&self, right: Right) -> bool {
-        self.groups.iter().any(|g| g.can.contains(&right) && g.folders.is_empty())
+        self.folders(right).any(Vec::is_empty)
+    }
+
+    /// The folders to start from when looking around, by name.
+    pub fn places(&self) -> Result<Vec<(String, PathBuf)>> {
+        if self.everywhere(Right::Read) {
+            #[cfg(unix)]
+            return Ok(vec![("Disk".into(), "/".into())]);
+            #[cfg(windows)]
+            return Ok(disks().map(|letter| (letter.into(), format!(r"{letter}:\").into())).collect());
+        }
+        let mut all = BTreeMap::new();
+        for folder in self.folders(Right::Read).flatten() {
+            let folder = expand(&folder.to_string_lossy())?;
+            let name = folder.file_name().map_or("Disk".into(), |name| name.to_string_lossy().into_owned());
+            let numbered = (2..).map(|n| format!("{name} {n}"));
+            // The systems that look at these do not tell `Work` from `work`.
+            let free = |name: &String| {
+                all.iter().all(|(other, at): (&String, _)| !other.eq_ignore_ascii_case(name) || *at == folder)
+            };
+            let name = std::iter::once(name.clone()).chain(numbered).find(free).unwrap();
+            all.insert(name, folder);
+        }
+        Ok(all.into_iter().collect())
     }
 
     pub fn path(&self, right: Right, path: &str) -> Result<PathBuf> {
@@ -143,8 +174,8 @@ impl Access {
             bail!("not allowed: {} is not on a drive of this machine", path.display());
         }
         let real = resolve(&path)?;
-        if is_private(&real) {
-            bail!("not allowed: {} holds reach's own keys and rights", path.display());
+        if is_own(&real) {
+            bail!("not allowed: {} holds reach's own keys and rights, or is another machine", path.display());
         }
         if self.everywhere(right) {
             return Ok(path);
@@ -152,17 +183,34 @@ impl Access {
         let inside = |folder: &PathBuf| {
             expand(&folder.to_string_lossy()).is_ok_and(|f| f.canonicalize().is_ok_and(|f| real.starts_with(f)))
         };
-        if !self.groups.iter().any(|g| g.can.contains(&right) && g.folders.iter().any(inside)) {
+        if !self.folders(right).flatten().any(inside) {
             bail!("not allowed: {} is outside your folders", path.display());
         }
         Ok(real)
     }
 }
 
+/// Without network drives: one whose server is away takes 20 seconds to say so.
+#[cfg(windows)]
+fn disks() -> impl Iterator<Item = char> {
+    use windows_sys::Win32::{Storage::FileSystem::GetDriveTypeW, System::WindowsProgramming::DRIVE_REMOTE};
+    ('A'..='Z').filter(|letter| {
+        let root = format!(r"{letter}:\");
+        unsafe { GetDriveTypeW(crate::wide(&root).as_ptr()) != DRIVE_REMOTE && Path::new(&root).is_dir() }
+    })
+}
+
 /// Whether a path is inside the folder of any reach instance, of any person. The key in there would let a reader pose
-/// as this machine.
+/// as this machine. Or on another machine that is shown here, which gave its rights only to this one.
 pub fn is_private(path: &Path) -> bool {
-    let real = resolve(path).unwrap_or_else(|_| path.to_owned());
+    is_own(&resolve(path).unwrap_or_else(|_| path.to_owned()))
+}
+
+fn is_own(real: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::explorer::shows(real) {
+        return true;
+    }
     let own = [Scope::User, Scope::System].into_iter().filter_map(|s| s.dir().ok()?.canonicalize().ok());
     own.into_iter().any(|dir| real.starts_with(dir))
         || real.ancestors().any(|p| {
@@ -173,8 +221,23 @@ pub fn is_private(path: &Path) -> bool {
         })
 }
 
+/// Whether reach's own folder is found through this folder or link, and would not be any more once that is gone.
+pub fn holds_private(path: &Path) -> bool {
+    let Ok(there) = path.symlink_metadata() else { return false };
+    let same = |a: &Path, b: &Path| same_file::is_same_file(a, b).unwrap_or(false);
+    let is = |above: &Path| {
+        if !there.is_symlink() {
+            return there.is_dir() && same(above, path);
+        }
+        let [name, other] = [above, path].map(|p| p.file_name().unwrap_or_default().to_ascii_lowercase());
+        name == other && above.parent().zip(path.parent()).is_some_and(|(a, b)| same(a, b))
+    };
+    let own = [Scope::User, Scope::System].into_iter().filter_map(|scope| scope.dir().ok());
+    own.flat_map(|dir| [dir.canonicalize().ok(), Some(dir)]).flatten().any(|dir| dir.ancestors().any(is))
+}
+
 /// The real location of a path whose last parts may not exist yet.
-fn resolve(path: &Path) -> Result<PathBuf> {
+pub fn resolve(path: &Path) -> Result<PathBuf> {
     let mut missing = Vec::new();
     let mut at = path;
     loop {
@@ -248,7 +311,8 @@ impl Scope {
                 let name = clean_name(&hostname()) + suffix;
                 let (groups, peers) = (BTreeMap::new(), BTreeMap::new());
                 let (listen, mode) = (every_address(), Mode::default());
-                let config = Config { name, port, listen, cable: true, mode, clipboard: false, groups, peers };
+                let config =
+                    Config { name, port, listen, cable: true, mode, clipboard: false, files: false, groups, peers };
                 self.save(&config)?;
                 Ok(config)
             }
