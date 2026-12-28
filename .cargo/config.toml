@@ -1,3 +1,7 @@
 # Without it, a PC that never got Microsoft's C++ runtime cannot start reach.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Else a drive signs what it sends to Windows without the help of the processor.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8"]
